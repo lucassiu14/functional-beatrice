@@ -51,14 +51,48 @@ flags.DEFINE_float('temp_lower_bound', 0.01, 'Extent of continuous relaxation.',
 flags.DEFINE_integer('sparse_concrete', 51, 'Non-zero locations of the concrete vector per iteration.', lower_bound=1)
 flags.DEFINE_integer('n_caus', 10, 'Prior number of causal variants.', lower_bound=1)
 flags.DEFINE_boolean('allow_dup', False, 'Allow duplicate variants across credible sets.')
+flags.DEFINE_string('rss_z_rescale', 'null',
+                    "Put z on a COMMON residual scale before the ABF sees it: "
+                    "'lead' (reference = full-model residual, n-2+max(z^2); "
+                    "statistically correct, leaves max|z| unchanged), "
+                    "'null' (reference = n-1; EXACTLY susieR's susie_rss "
+                    "adjustment, conservative), or 'off' (pre-fix behaviour). "
+                    "se_j = 1/sqrt(n-2+z_j^2) exactly, so an estimated se makes "
+                    "the RSS model's S signal-dependent and over-disperses the "
+                    "conditional residuals; see joint_trainer.rss_rescale_z.")
 flags.DEFINE_list('neural_network', '10,200,10', 'Finemapping net hidden dims.')
 flags.DEFINE_list('prior_neural_network', '10,200,10', 'LassoNet prior hidden dims.')
 flags.DEFINE_float('prior_regularisation', 0.1255, 'L2 regularisation on the prior (p_0).')
+flags.DEFINE_float('prior_mass', 0.0,
+                   'Anchor each region\'s prior so sum(p_0) equals this. '
+                   '1.0 reproduces published BEATRICE, whose prior is the '
+                   'constant 1/m (trainer.py:386), so sum(p_0) = 1. '
+                   '0 (default) leaves the learned scale unanchored, which '
+                   'is the behaviour before this flag existed.')
 flags.DEFINE_float('lambda_l1', 0.1223,
                    'L1 penalty for LassoNet skip connections, ignored by the linear head. '
                    'The default is the best value from a sweep of this penalty; below '
                    '~0.06 annotation selection is no better than chance.')
 flags.DEFINE_float('hierarchy_M', 10.15, 'LassoNet hierarchy constraint multiplier.')
+flags.DEFINE_float('posterior_completion', 0.0,
+                   'Finish the partial sum calculate_pip takes. PIPs are '
+                   'normalised over the configurations the Concrete sampler '
+                   'visited, not over all of them, which biases them UPWARD by '
+                   'the omitted posterior mass. This runs add/delete/swap '
+                   'neighbourhood moves until a round discovers less than this '
+                   'fraction of new mass. 1e-3 is a sensible setting; 0 '
+                   '(default) is the behaviour before this flag existed. '
+                   'Changes no model, prior or likelihood - only how much of '
+                   'the posterior is summed.')
+flags.DEFINE_integer('completion_seeds', 8,
+                     'Configurations to expand from each completion round, '
+                     'heaviest first.')
+flags.DEFINE_integer('completion_width', 32,
+                     'Restrict add/swap to the top-N variants by current PIP.')
+flags.DEFINE_integer('completion_rounds', 4,
+                     'Maximum completion rounds before stopping regardless of '
+                     'the tolerance.')
+
 
 
 def _parse_manifest(path, default_N):
@@ -106,10 +140,16 @@ def main(argv):
         'lambda_l1': FLAGS.lambda_l1,
         'hierarchy_M': FLAGS.hierarchy_M,
         'n_causal': FLAGS.n_caus,
+        'prior_mass': FLAGS.prior_mass,
+        'posterior_completion': FLAGS.posterior_completion,
+        'completion_seeds': FLAGS.completion_seeds,
+        'completion_width': FLAGS.completion_width,
+        'completion_rounds': FLAGS.completion_rounds,
         'coverage_ths': FLAGS.gamma_coverage,
         'selection_prob': FLAGS.gamma_selection,
         'key_thres': FLAGS.gamma_key,
         'allow_duplicates': FLAGS.allow_dup,
+        'rss_z_rescale': FLAGS.rss_z_rescale,
     }
     joint_trainer.run_joint(options)
 

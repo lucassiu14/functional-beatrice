@@ -387,6 +387,10 @@ def main(options):
     sigma_sq =  gpu_ts(options['sigma_sq'])
     m  = load_object(os.path.join(options['target'],'res'))['memo']
     mean_memo = load_object(os.path.join(options['target'],'res'))['mean_memo']
+    # Mass in the memo as the trainer left it, before the sweep below enlarges
+    # it. Needed to attribute how much of the completion work this file is
+    # already doing on its own.
+    _w_raw, _n_raw = float(sum(m.values())), len(m)
 
 
     ###############################################################################################################################################
@@ -404,6 +408,28 @@ def main(options):
         ss.pop(ij)
         add(m, mean_memo, Z, LD, n_sub, sigma_sq, p0, S,ss, range(bp))
 
+    # --- complete the sum HERE, where it still reaches pip.csv --------------
+    # joint_trainer runs completion before saving `res`, but the sweep above
+    # then enlarges the memo further and `pip` is recomputed below, so anything
+    # the trainer found is only a starting point. Probe 4465 measured what a
+    # pass at THIS point adds to the swept memo: 0.42 of the final mass in one
+    # region (and 0.006 in another - it is highly region-dependent), at ~6s per
+    # region for width=512. Since everything downstream reads pip.csv
+    # (wrapper_fb_joint.R:72,:234) and never res['pip'], this is the only
+    # placement at which completing the sum changes a reported number.
+    #
+    # Note each pass stops by EXHAUSTING its neighbourhood (last_gain=0.0 in
+    # every row of 4465), not by reaching `tol`, so widening the window - not
+    # raising the round cap - is what recovers more.
+    _ctol = float(options.get('posterior_completion', 0) or 0)
+    if _ctol > 0:
+        from scripts.joint_trainer import complete_posterior   # lazy: cycle
+        complete_posterior(m, mean_memo, S, Z, LD, n_sub, sigma_sq, p0, bp,
+                           n_seed=int(options.get('completion_seeds', 8)),
+                           width=int(options.get('completion_width', 32)),
+                           max_rounds=int(options.get('completion_rounds', 4)),
+                           tol=_ctol)
+
     #########################################################################################################################################################
     # PIPs are computed and written BEFORE the credible-set search, for two
     # reasons. (1) find_credible_set can fail - at a large sparse_concrete it
@@ -411,7 +437,129 @@ def main(options):
     # them to a crash in machinery the caller may not even want is wrong.
     # (2) It keeps pip.csv holding the same quantity whether or not sets are
     # built. Set `options['skip_cred_sets']` to stop here.
+    # --- DIAGNOSTIC: how complete is the sum pip.csv is written from? -------
+    # Everything downstream reads THIS pip.csv, not res['pip']
+    # (wrapper_fb_joint.R:72,:234), and the sweep above - cond_stepwise_causal
+    # plus add - has already enlarged `m` using the same add/delete/change
+    # moves (:241-290) that joint_trainer.complete_posterior uses. So the
+    # quantity that bounds the REPORTED PIPs' error is the mass still missing
+    # HERE, not the mass the raw sampler memo was missing.
+    #
+    # Measured on a COPY: altering `m` would change the pip.csv this number is
+    # reported for. Written to the path in FB_COMPLETION_LOG because the
+    # wrapper captures python's stdout and discards it on success
+    # (wrapper_fb_joint.R:219-228) and then deletes the per-region target dir,
+    # so neither stdout nor a file in `target` survives.
+    _diag = os.environ.get('FB_COMPLETION_LOG', '')
+    if _diag:
+        try:
+            # Lazy: joint_trainer imports THIS module (:54), so a top-level
+            # import here would be circular.
+            import time as _time
+            from scripts.joint_trainer import complete_posterior
+            _w_sweep = float(sum(m.values()))
+            sweep_gain = ((_w_sweep - _w_raw) / _w_sweep) if _w_sweep > 0 else 0.0
+            # `width` restricts add/swap to the top-`width` variants by PIP, so
+            # it sets the SIZE OF THE NEIGHBOURHOOD, and the 4421 probe showed
+            # that is the binding constraint, not max_rounds: completion
+            # reported last_gain=0 (neighbourhood exhausted) while ~0.5 of the
+            # mass was still missing. Sweeping width measures how far delta can
+            # actually be driven, and what it costs, in ONE run.
+            _seeds = int(os.environ.get('FB_DIAG_SEEDS', 8))
+            _rounds = int(os.environ.get('FB_DIAG_ROUNDS', 4))
+            _widths = [int(w) for w in
+                       os.environ.get('FB_DIAG_WIDTHS', '32,128').split(',')
+                       if w.strip()]
+            with open(_diag, 'a') as fh:
+                for _w in _widths:
+                    probe = dict(m)
+                    _t0 = _time.time()
+                    hist = complete_posterior(probe, mean_memo, S, Z, LD,
+                                              n_sub, sigma_sq, p0, bp,
+                                              n_seed=_seeds, width=_w,
+                                              max_rounds=_rounds, tol=1e-4)
+                    _secs = _time.time() - _t0
+                    _w_done = float(sum(probe.values()))
+                    # NOT a residual. This is the mass this pass RECOVERED as a
+                    # fraction of the new total, so it RISES with width (0.165
+                    # -> 0.234 -> 0.252 in probe 4465) and cannot bound what is
+                    # still missing. Read it as a LOWER bound on how incomplete
+                    # the swept memo was: 1 - recovered is the share of the
+                    # found mass the sweep already held.
+                    recovered = (((_w_done - _w_sweep) / _w_done)
+                                 if _w_done > 0 else 0.0)
+                    fh.write("target=%s width=%d seeds=%d configs raw=%d "
+                             "sweep=%d completed=%d sweep_gain=%.6f "
+                             "mass_recovered=%.6f rounds=%d last_gain=%.3e "
+                             "secs=%.1f\n"
+                             % (os.path.basename(options['target']), _w,
+                                _seeds, _n_raw, len(m), len(probe),
+                                sweep_gain, recovered, len(hist),
+                                hist[-1]['mass_gained'] if hist
+                                else float('nan'), _secs))
+                    fh.flush()
+        except Exception as ex:
+            with open(_diag, 'a') as fh:
+                fh.write("target=%s DIAGNOSTIC FAILED: %s: %s\n"
+                         % (os.path.basename(options['target']),
+                            type(ex).__name__, str(ex)[:200]))
+
     pip = calculate_pip(m, bp)
+
+    # --- DIAGNOSTIC: the weighted configuration-SIZE distribution -----------
+    # sum_j PIP_j = sum_g w(g)|g| / sum_g w(g) = E[|gamma| | gamma in M]. So the
+    # number of variants that CAN carry a high PIP is set by how large the
+    # configurations in M are, and nothing else. M is dominated by the trainer's
+    # Concrete draws, whose size is
+    #     |gamma| = #{j in top-`sparse_concrete` : c_j > eps},  eps = `gamma`
+    # (joint_trainer.py:141-144, :395). That makes `gamma` - not `sigma_sq` and
+    # not sum(p0) - the knob that sets realised mass, and therefore the FDR@0.95
+    # floor. Both of the alternatives were measured on a real 1000G locus
+    # (600 variants, 170 kb, 463 pairs at |r|>0.99) against this same abf/add/
+    # calculate_pip path: prior_mass 0.5->5 moved sum(PIP) from 1.01 to 1.08 at
+    # |z|=3 and from 1.05 to 1.38 at |z|=8 with ZERO false positives at 0.95,
+    # and sigma_sq over kappa=10..450 never made |gamma|>1 win when z is drawn
+    # consistently with the LD. Neither can produce the 11.8 observed at S=1.
+    #
+    # E|g| below is computed independently of `pip` and must EQUAL sum(pip); a
+    # mismatch means the two disagree about the same memo, so it is a check as
+    # well as a measurement. O(|M|), no model evaluations.
+    _slog = os.environ.get('FB_SIZE_LOG', '')
+    if _slog:
+        try:
+            _tot, _by = 0.0, {}
+            for _k, _v in m.items():
+                _w = float(np.asarray(_v).squeeze())
+                _tot += _w
+                _by[len(_k)] = _by.get(len(_k), 0.0) + _w
+            _ek = (sum(k * w for k, w in _by.items()) / _tot) if _tot > 0 else float('nan')
+            _top = sorted(_by.items(), key=lambda kv: -kv[1])[:6]
+            # The PRIOR's admission cost. Adding variant j to a configuration
+            # changes the prior term by log(p0_j/(1-p0_j)); the likelihood pays
+            # about 0.5*z_c^2 and the logdet about 0.5*log(1+n*sigma^2). So
+            # `cost_med` is what a variant must beat to be worth including, and
+            # when it approaches 0 extra variants are FREE and configurations
+            # grow until they hit a cap (n_caus / sparse_concrete).
+            _p0n = cpu(p0).data.numpy().reshape(-1)
+            _pmed, _pmax = float(np.median(_p0n)), float(_p0n.max())
+            _cost = lambda q: float(np.log(q / (1 - q))) if 0 < q < 1 else float('nan')
+            with open(_slog, 'a') as fh:
+                fh.write("target=%s configs=%d sum_pip=%.4f E_size=%.4f "
+                         "mass_on_size1=%.4f top_sizes=%s "
+                         "p0_sum=%.4f p0_med=%.3e p0_max=%.3e "
+                         "cost_med=%.2f cost_max=%.2f\n"
+                         % (os.path.basename(options['target']), len(m),
+                            float(np.sum(pip)), _ek,
+                            (_by.get(1, 0.0) / _tot) if _tot > 0 else float('nan'),
+                            ";".join("%d:%.3f" % (k, w / _tot) for k, w in _top),
+                            float(_p0n.sum()), _pmed, _pmax,
+                            _cost(_pmed), _cost(_pmax)))
+        except Exception as ex:
+            with open(_slog, 'a') as fh:
+                fh.write("target=%s SIZE DIAGNOSTIC FAILED: %s: %s\n"
+                         % (os.path.basename(options['target']),
+                            type(ex).__name__, str(ex)[:200]))
+
     df = pd.DataFrame({'variant_index': list(range(bp)), 'pip': pip,
                        'variant_names': options['names']})
     df.to_csv(os.path.join(options['target'], 'pip.csv'), index=False)
