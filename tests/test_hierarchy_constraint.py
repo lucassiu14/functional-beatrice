@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-"""LassoNetPrior.apply_hierarchy_constraint must match the per-feature loop.
+"""LassoNetPrior.apply_hierarchy_constraint against the per-feature loop.
 
     python tests/test_hierarchy_constraint.py   # device from BEATRICE_DEVICE
 
-The constraint is applied to all features at once. This compares it with the
-former loop over features (one torch.norm per column, a host-side compare,
-and a column rescale) on fixed inputs: a column with norm 0, a feature with
-theta 0, a column exactly at the threshold, columns above and below it, and
-a NaN column. The default first-layer width must agree bit for bit; wider
-layers must agree to float32 tolerance and rescale the same columns.
+Fixed inputs cover zero norms, zero theta, a column at the threshold and a
+NaN column. Widths up to 64 must match bit for bit; wider to float32
+tolerance, rescaling the same columns.
 """
 import os
 import sys

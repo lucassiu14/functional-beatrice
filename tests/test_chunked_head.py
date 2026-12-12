@@ -1,22 +1,12 @@
 #!/usr/bin/env python3
-"""Component test: the row-chunked LassoNet prior head against the plain one.
+"""LassoNetPrior.forward(row_chunk=c) against the plain head.
 
     python tests/test_chunked_head.py            # CPU, and CUDA when available
 
-`LassoNetPrior.forward(..., row_chunk=c)` evaluates the hidden path over
-chunks of c rows and recomputes each chunk in the backward (`_RowChunkedHead`).
-It must give the plain head's p_0 and logit per row and the plain head's
-gradient for every parameter, up to float32 rounding (a GEMM over fewer rows
-may round differently, and the weight gradients are summed chunk by chunk).
-
-Checked on a synthetic input of 1,003 rows, with chunk sizes that give one row
-per chunk, several chunks with a ragged last one, one row short of the input,
-exactly the input and more than the input (the last two take the plain path),
-under p0_only=True (the joint trainer's call) and p0_only=False. The chunked
-path treats the input as a constant; an input that requires grad takes the
-plain path, so its input gradient is checked to equal the plain head's. Under
-no_grad the plain path runs and the output is bit-identical. Also checks
-joint_trainer.head_chunk_size's auto rule.
+Same p_0, logit and parameter gradients to float32 tolerance for chunk sizes
+from 1 row to beyond the input, p0_only True and False; bit-identical when
+the input requires grad or under no_grad (the plain path). Also checks
+joint_trainer.head_chunk_size.
 """
 import os
 import sys

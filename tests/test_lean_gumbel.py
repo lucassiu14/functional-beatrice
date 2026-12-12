@@ -1,59 +1,29 @@
 #!/usr/bin/env python3
-"""Component test: network.forward(lean=True) against the default path.
+"""network.forward(lean=True) against the default path.
 
-    python tests/test_lean_gumbel.py            # device from BEATRICE_DEVICE
     BEATRICE_DEVICE=cuda python tests/test_lean_gumbel.py
 
-The joint trainer calls network.forward(T, samples, lean=True) and keeps only
-the first output, the `samples` binary-concrete vectors. The default path
-also draws two single vectors (z_N1, z_N2) the joint trainer throws away;
-the lean path no longer draws them at all, so the host RNG stream stops
-advancing for their uniforms and every later draw differs. This checks, on
-fixed inputs (the small preset's region 1, fixed seeds):
-
-1. with the stream aligned (the same seed, and after each lean call the two
-   discarded uniforms consumed by hand), the lean path's used draws are
-   bit-identical to the default path's, call after call, and imp is equal;
-2. without the alignment the second call's draws differ (the stream really
-   changed), and the lean path's used draws have the same distribution as
-   the default path's: per variant, a two-sample Kolmogorov-Smirnov test at
-   alpha = 1e-3 on many draws, and the pooled mean and variance of the
-   draws agree to within their sampling error.
+The lean path skips the two discarded single draws, so the host RNG stream
+advances less. On the small preset's region 1:
+1. with the stream realigned by hand, the used draws are bit-identical;
+2. unaligned, they differ but have the same distribution (per-variant KS at
+   alpha = 1e-3, pooled mean and second moment).
 """
 import math
-import os
-import subprocess
 import sys
 
 import numpy as np
 import torch
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, REPO)
-
+from _fixtures import load                                 # noqa: E402
 from scripts.convert_to_gpu import gpu                     # noqa: E402
 from scripts.convert_to_gpu_scalar import gpu_ts           # noqa: E402
-from scripts.ld_regularisation import regularize_ld        # noqa: E402
 from scripts.trainer_annot import network                  # noqa: E402
 
 NN = [10, 200, 10]       # the joint trainer's default finemapping-net dims
 T = 0.5                  # a mid-training temperature
 SAMPLES = 4
 KS_ALPHA_C = 1.949       # c(alpha) for alpha = 1e-3
-
-
-def load(region):
-    data = os.path.join(REPO, "examples/data")
-    if not os.path.exists(os.path.join(data, "manifest.tsv")):
-        subprocess.run([sys.executable, os.path.join(REPO, "examples", "make_example_data.py"),
-                        "--preset", "small"], check=True, stdout=subprocess.DEVNULL)
-    z = np.loadtxt(os.path.join(data, f"region{region}.z"), usecols=1)
-    ld_path = os.path.join(data, f"region{region}.npy")
-    ld = np.load(ld_path) if os.path.exists(ld_path) else np.loadtxt(
-        os.path.join(data, f"region{region}.ld"))
-    LD = regularize_ld(gpu(torch.from_numpy(ld.astype(np.float32))))
-    Z = gpu(torch.from_numpy(z.astype(np.float32)))
-    return Z, LD
 
 
 def make_model(Z, LD):
@@ -150,7 +120,7 @@ def check_distribution(model, n_calls=400):
 
 def main():
     print(f"device: {gpu(torch.zeros(1)).device}")
-    Z, LD = load(1)
+    Z, LD = load("small", 1)
     model = make_model(Z, LD)
     print("1. aligned stream: lean draws vs default draws")
     ok1 = check_aligned(model)

@@ -1,61 +1,28 @@
 #!/usr/bin/env python3
-"""Component test: the joint step's batched solve against the per-region path.
+"""The joint step's batched solve, non-finite masking and best-draw choice
+against the per-draw loop they replace.
 
-    python tests/test_joint_batch.py            # device from BEATRICE_DEVICE
     BEATRICE_DEVICE=cuda python tests/test_joint_batch.py
 
-run_joint solves every region's K x K Woodbury system of a step in ONE
-batched inverse + logdet (`_batched_log_likelihood`), and replaces the
-per-draw host checks `if not torch.isfinite(ll): continue` and
-`u.max() > best_u.max()` with device-side masks (`_region_finish`,
-`_best_draw`). This checks, on fixed inputs:
-
-1. the batched log-likelihoods against the per-matrix formula the old loop
-   evaluated (torch.inverse / torch.logdet of one (K, K) matrix at a time),
-   to float32 tolerance, and that the batch is no further from a float64
-   evaluation than the per-matrix path is; mixed K (identity padding) too;
-2. the non-finite masking against the old host `isfinite ... continue`
-   loop: equal region loss, and the same (finite) gradients, including a
-   region with a non-finite draw;
-3. the best-draw choice against the old host scan `u.max() > best_u.max()`,
-   identical indices over every combination of ties, NaN maxima and
-   non-finite draws for up to 4 draws.
-
-Uses the small preset's AR(1) LD and the medium preset's panel LD.
+1. batched log-likelihoods vs per-matrix (float32 tolerance, and no further
+   from float64), including mixed K;
+2. region loss and gradients with non-finite draws vs the host skip loop;
+3. _best_draw vs the host scan over ties, NaN and non-finite draws.
 """
 import itertools
 import math
-import os
-import subprocess
 import sys
 
 import numpy as np
 import torch
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, REPO)
-
+from _fixtures import load                                 # noqa: E402
 from scripts.convert_to_gpu import gpu                     # noqa: E402
 from scripts.convert_to_gpu_scalar import gpu_ts           # noqa: E402
-from scripts.ld_regularisation import regularize_ld        # noqa: E402
 import scripts.joint_trainer as jt                         # noqa: E402
 
 N_SUB, SIGMA_SQ = 50_000, 0.0899
 REL_TOL = 2e-5      # |batched - single| / max(1, |single|) on a log-likelihood
-
-
-def load(preset, region):
-    data = os.path.join(REPO, {"small": "examples/data", "medium": "examples/data_medium"}[preset])
-    if not os.path.exists(os.path.join(data, "manifest.tsv")):
-        subprocess.run([sys.executable, os.path.join(REPO, "examples", "make_example_data.py"),
-                        "--preset", preset], check=True, stdout=subprocess.DEVNULL)
-    z = np.loadtxt(os.path.join(data, f"region{region}.z"), usecols=1)
-    ld_path = os.path.join(data, f"region{region}.npy")
-    ld = np.load(ld_path) if os.path.exists(ld_path) else np.loadtxt(
-        os.path.join(data, f"region{region}.ld"))
-    LD = regularize_ld(gpu(torch.from_numpy(ld.astype(np.float32))))
-    Z = gpu(torch.from_numpy(z.astype(np.float32)))
-    return Z, LD
 
 
 def concrete(p, rng, n):
