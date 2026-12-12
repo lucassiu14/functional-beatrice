@@ -57,6 +57,25 @@ flags.DEFINE_string('ld_cache', os.environ.get('FB_LD_CACHE', ''),
                     "O(m^3) eigendecomposition for any block already seen, with "
                     "bit-identical results. Expect one float32 matrix per distinct "
                     "block, the size of the .npy LD.")
+flags.DEFINE_integer('region_chunk', 0,
+                     "Regions per backward pass in the joint training loop. "
+                     "Each chunk of regions runs its forward and backward "
+                     "before the next starts, so only one chunk's activations "
+                     "are held at a time; the gradients, and so the results, "
+                     "are those of one backward over every region. 0 (default) "
+                     "= auto: the fewest chunks whose activations fit under "
+                     "the prior head's own backward (2 at the default widths) "
+                     "on CUDA, one chunk on the CPU.",
+                     lower_bound=0)
+flags.DEFINE_integer('head_chunk', 0,
+                     "Variants per chunk of the shared LassoNet prior head in "
+                     "the joint training loop. The head's hidden layers run "
+                     "over one chunk at a time and are recomputed chunk by "
+                     "chunk in the backward, so their activations over every "
+                     "variant are never held at once; p_0 is unchanged, the "
+                     "head's gradients are summed in another order. 0 "
+                     "(default) = auto: 65536 on CUDA, unchunked on the CPU.",
+                     lower_bound=0)
 flags.DEFINE_string('rss_z_rescale', 'null',
                     "Put z on a COMMON residual scale before the ABF sees it: "
                     "'lead' (reference = full-model residual, n-2+max(z^2); "
@@ -157,6 +176,8 @@ def main(argv):
         'allow_duplicates': FLAGS.allow_dup,
         'rss_z_rescale': FLAGS.rss_z_rescale,
         'ld_cache': FLAGS.ld_cache,
+        'region_chunk': FLAGS.region_chunk,
+        'head_chunk': FLAGS.head_chunk,
     }
     joint_trainer.run_joint(options)
 

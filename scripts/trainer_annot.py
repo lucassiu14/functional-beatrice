@@ -216,6 +216,53 @@ class priornetwork(nn.Module):
         return bin_concrete, bin_concrete1, bin_concrete2, imp_o
 
 
+class _RowChunkedHead(torch.autograd.Function):
+    """y = net(X) evaluated over row chunks of X, saving only X.
+
+    net is applied row by row, so the output of each chunk is the matching
+    rows of net(X). The forward keeps no activations; the backward recomputes
+    one chunk's activations at a time and accumulates the parameters'
+    gradients chunk by chunk (a sum over rows in a different order). The
+    activations of the full (n, width) hidden layers are therefore never
+    alive at once: about one chunk's worth is, during the backward. X is
+    taken as a constant (no gradient flows to it)."""
+
+    @staticmethod
+    def forward(ctx, X, chunk, net, *params):
+        # params are the leaves net reads (passed so autograd routes their
+        # gradients here); kept on ctx, as leaves they make no cycle.
+        ctx.net, ctx.chunk, ctx.params = net, chunk, params
+        ctx.save_for_backward(X)
+        n = X.shape[0]
+        out = None
+        for lo in range(0, n, chunk):
+            y = net(X[lo:lo + chunk])
+            if out is None:
+                out = y.new_empty((n,) + tuple(y.shape[1:]))
+            out[lo:lo + chunk] = y
+        return out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_out):
+        (X,) = ctx.saved_tensors
+        net, chunk, params = ctx.net, ctx.chunk, ctx.params
+        grads = [None] * len(params)
+        live = [i for i, p in enumerate(params) if p.requires_grad]
+        with torch.enable_grad():
+            for lo in range(0, X.shape[0], chunk):
+                y = net(X[lo:lo + chunk])
+                g = torch.autograd.grad(y, [params[i] for i in live],
+                                        grad_out[lo:lo + chunk],
+                                        allow_unused=True)
+                for i, gi in zip(live, g):
+                    if gi is None:
+                        continue
+                    grads[i] = gi if grads[i] is None else grads[i].add_(gi)
+                del y, g
+        return (None, None, None) + tuple(grads)
+
+
 class LassoNetPrior(nn.Module):
     """
     LassoNet-based prior network for annotation feature selection.
@@ -362,7 +409,15 @@ class LassoNetPrior(nn.Module):
         u = (-torch.log(-torch.log(rand_like_hostrng(alpha) + 1e-10) + 1e-10) + alpha) / t
         return F.softmax(u, dim=1)
 
-    def forward(self, X, T, samples, p0_only=False):
+    def _hidden(self, X):
+        """The hidden path, X -> (bp, 1)."""
+        return self.hidden_layers(self.relu(self.first_hidden(X)))
+
+    def _hidden_params(self):
+        return (list(self.first_hidden.parameters())
+                + list(self.hidden_layers.parameters()))
+
+    def forward(self, X, T, samples, p0_only=False, row_chunk=0):
         """
         Forward pass through LassoNet.
 
@@ -370,6 +425,11 @@ class LassoNetPrior(nn.Module):
             X: (bp, m) annotation matrix
             T: temperature for Gumbel-Softmax
             samples: number of MC samples
+            row_chunk: when > 0, fewer than X's rows, and autograd is on,
+                evaluate the hidden path over chunks of this many rows and
+                recompute it chunk by chunk in the backward, so its
+                (bp, width) activations are never all alive (same p_0 per
+                row; the weight gradients are summed in another order)
 
         Returns:
             bin_concrete, bin_concrete1, bin_concrete2, imp_o
@@ -380,8 +440,14 @@ class LassoNetPrior(nn.Module):
         skip_out = self.skip(X)  # (bp, 1)
 
         # Hidden layer path
-        h = self.relu(self.first_hidden(X))  # (bp, hidden_dims[0])
-        hidden_out = self.hidden_layers(h)  # (bp, 1)
+        if (row_chunk and 0 < row_chunk < X.shape[0]
+                and torch.is_grad_enabled() and not X.requires_grad):
+            hidden_out = _RowChunkedHead.apply(
+                X, int(row_chunk), self._hidden,
+                *[p for p in self._hidden_params()])  # (bp, 1)
+        else:
+            h = self.relu(self.first_hidden(X))  # (bp, hidden_dims[0])
+            hidden_out = self.hidden_layers(h)  # (bp, 1)
 
         # Combine skip and hidden paths into the one identified logit, then pin
         # a zero first logit beside it. The (bp, 2) shape leaves every downstream
