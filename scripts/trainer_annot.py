@@ -7,7 +7,7 @@ import shutil
 import os
 from scripts.convert_to_gpu import gpu
 from scripts.convert_to_gpu_and_tensor import gpu_t
-from scripts.convert_to_gpu_scalar import gpu_ts
+from scripts.convert_to_gpu_scalar import gpu_ts, gpu_const
 from scripts.convert_to_cpu import cpu
 # One definition, imported by both this module and generate_credible_sets:
 # two copies is how the memo-normalisation fix came to land in only one.
@@ -126,20 +126,34 @@ class network(nn.Module):
         return F.softmax(u,dim=1)
 
 
-    def forward(self, T, samples):
+    def forward(self, T, samples, lean=False):
         """ The inference module which generates the parameters of the binary
         concrete distribution and generate samples of binary concrete vectors.
+
+        lean=True (the joint trainer, which discards the two single draws):
+        only the `samples` vectors it uses are drawn; the two single draws are
+        not made at all (no host uniforms, device copy or Gumbel transform)
+        and None comes back in their place. The used draw is the same
+        distribution as before, but the host RNG stream no longer advances
+        for the discarded uniforms, so later draws differ from the default
+        path's. The host copy of imp_o into self.imp and the NaN print check
+        (two device syncs) are skipped too. The default keeps the
+        single-locus behaviour.
         """
 
-        eps = gpu_ts(10**-7)
+        eps = gpu_const(10**-7)
         X   = self.x.unsqueeze(1)
         out = self.conc(self.A3(self.N3(self.A2(self.N2(self.A1(self.N1(self.L1(X).T).T).T).T).T).T)  )
 
         imp     = gpu(torch.exp(out))
         imp_o   = imp[:,1]/torch.sum(imp,dim=1)
+        if lean:
+            eps = gpu_const(10**-6)
+            z_N = self.gumbel(torch.log(imp.repeat(samples, 1)+eps), T)
+            return z_N[:,1].reshape(samples,len(imp_o)), None, None, imp_o
         self.imp = cpu(imp_o.detach()).data.numpy()
 
-        eps = gpu_ts(10**-6)
+        eps = gpu_const(10**-6)
         if self.training:
                  z_N     = self.gumbel(torch.log(imp.repeat(samples, 1)+eps), T)
                  z_N1    = self.gumbel(torch.log(imp.repeat(1, 1)+eps), T)
@@ -324,19 +338,24 @@ class LassoNetPrior(nn.Module):
             theta = self.get_skip_weights()  # (m, 1)
             W1 = self.get_first_layer_weights()  # (hidden_dims[0], m)
 
-            # For each feature j
-            for j in range(self.m):
-                theta_j_norm = torch.norm(theta[j], p=2)  # L2 norm of θ_j
-                W1_j = W1[:, j]  # Column j of W^(1)
-                W1_j_norm = torch.norm(W1_j, p=2)
+            # All features j at once, with no host sync. Each layout below sums
+            # a column in the same order as torch.norm(W1[:, j]) on that
+            # device (on CUDA, for hidden widths up to 64), so the result
+            # matches the former per-feature loop bit for bit.
+            theta_norm = torch.linalg.vector_norm(theta, dim=1)  # ||θ_j||_2
+            if W1.is_cuda:
+                W1_norm = torch.linalg.vector_norm(W1.t().contiguous(), dim=1)
+            else:
+                W1_norm = torch.linalg.vector_norm(W1, dim=0)    # ||W^(1)_j||_2
 
-                # Hierarchy constraint: ||W^(1)_j||_2 ≤ M * ||θ_j||_2
-                max_allowed = self.M * theta_j_norm
+            # Hierarchy constraint: ||W^(1)_j||_2 ≤ M * ||θ_j||_2
+            max_allowed = self.M * theta_norm
 
-                if W1_j_norm > max_allowed and W1_j_norm > 0:
-                    # Scale down W^(1)_j to satisfy constraint
-                    scale = max_allowed / W1_j_norm
-                    self.first_hidden.weight[:, j] = W1_j * scale
+            # Scale down the violating columns; the others are multiplied by 1
+            shrink = (W1_norm > max_allowed) & (W1_norm > 0)
+            scale = torch.where(shrink, max_allowed / W1_norm,
+                                torch.ones_like(W1_norm))
+            W1.mul_(scale)
 
     def gumbel(self, alpha, t):
         """Generate Binary Concrete Vectors."""
