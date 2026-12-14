@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Canonical LD regularisation.
+"""Canonical LD regularisation."""
 
-This lived as two byte-identical copies, in trainer_annot.py and
-generate_credible_sets.py. That is the shape of a bug we have now paid for
-twice: the memo-normalisation fix landed in reformat_memo and not in abf, and
-the two halves of the memo then sat on different scales for months. One
-definition, imported by both.
-"""
+import hashlib
+import os
+import tempfile
+
 import numpy as np
 import torch
 
@@ -29,7 +27,6 @@ from scripts.convert_to_cpu import cpu
 #
 # Pass eig_floor=1e-3 to reproduce the previous behaviour exactly.
 ADAPTIVE = None
-
 
 def regularize_ld(LD, eig_floor=ADAPTIVE):
     """Project LD onto the nearest PD correlation matrix.
@@ -97,3 +94,51 @@ def regularize_ld(LD, eig_floor=ADAPTIVE):
           "(min eigenvalue was {:.3e}, floor {:.3e}, max |change| {:.4f})".format(
               float(s.min()), floor, float(np.abs(A - _A).max())))
     return gpu(torch.from_numpy(A.astype(_A.dtype)))
+
+
+def cache_path(ld_np, cache_dir, eig_floor=ADAPTIVE):
+    """Where regularize_ld_cached keeps this matrix's regularised form."""
+    a = np.ascontiguousarray(ld_np)
+    h = hashlib.blake2b(digest_size=20)
+    h.update(f"{eig_floor!r}|{a.dtype.str}|{a.shape}".encode())
+    h.update(memoryview(a).cast("B"))
+    return os.path.join(cache_dir, h.hexdigest() + ".npy")
+
+
+def regularize_ld_cached(ld_np, cache_dir, eig_floor=ADAPTIVE):
+    """regularize_ld with an on-disk cache, keyed by the matrix's CONTENT.
+
+    On real (non-PD) reference LD, regularize_ld runs a float64
+    eigendecomposition per block - O(m^3), serial, on the CPU.
+    Its output depends only on the input matrix, the floor and
+    the algorithm, so it is computed once per distinct LD block and
+    reused: by every later run, seed and trait fitted against the
+    same reference panel.
+
+    ld_np      the raw LD as read from disk (numpy, any float dtype).
+    cache_dir  directory for the cached matrices; created if needed.
+
+    The key hashes the matrix bytes, its dtype and shape, and the floor.
+    The cached value is the same as that returned by regularize_ld.
+    """
+    a = np.ascontiguousarray(ld_np)
+    path = cache_path(a, cache_dir, eig_floor)
+
+    if os.path.exists(path):
+        try:
+            return gpu(torch.from_numpy(np.load(path)))
+        except (OSError, ValueError):
+            pass                        # unreadable entry: recompute and replace
+
+    out = regularize_ld(gpu(torch.from_numpy(a)), eig_floor)
+    os.makedirs(cache_dir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=cache_dir, suffix=".npy.tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            np.save(f, cpu(out).data.numpy())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    return out

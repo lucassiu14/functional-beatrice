@@ -184,3 +184,28 @@ starts costing accuracy rather than buying interpretability.
 `--max_iter 1500` and three 300-variant regions keep this fast. For real loci
 expect a few thousand iterations and correspondingly longer runs; set
 `BEATRICE_DEVICE=cuda` to use a GPU.
+
+### Larger simulated benchmarks
+
+The same generator scales up with `--preset`, for timing and for checking that
+an optimisation leaves the results unchanged:
+
+```bash
+python examples/make_example_data.py --preset medium   # -> examples/data_medium
+python examples/make_example_data.py --preset large    # -> examples/data_large
+
+python beatrice_joint.py --manifest examples/data_medium/manifest.tsv \
+    --N 50000 --n_caus 3 --max_iter 2000
+python examples/check_results.py examples/results_medium examples/data_medium
+```
+
+| preset | regions (null) | variants per region | annotations (informative) | LD | LD format |
+|---|---|---|---|---|---|
+| `small` | 3 (0) | 300 | 10 binary (2) | AR(1) blocks | text |
+| `medium` | 20 (5) | 1,000–5,000 | 30 binary + 20 continuous (2 + 2) | reference panel | `.npy` |
+| `large` | 50 (15) | 4,000–8,000 | 30 binary + 20 continuous (2 + 2) | reference panel | `.npy` |
+
+`small` is the example above, and its files are byte-identical to what this
+script has always produced. Any preset setting can be overridden, e.g.
+`--preset large --n_regions 30` or `--preset medium --ld ar1`; `meta.json` in
+the output directory records what was used.

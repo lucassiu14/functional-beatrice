@@ -44,14 +44,16 @@ from torch.autograd import Variable
 
 from scripts.convert_to_gpu import gpu
 from scripts.convert_to_gpu_and_tensor import gpu_t
-from scripts.convert_to_gpu_scalar import gpu_ts
+from scripts.convert_to_gpu_scalar import gpu_ts, gpu_const, gpu_eye
 from scripts.convert_to_cpu import cpu
-from scripts.device import rand_like_hostrng, device_report
+from scripts.device import rand_like_hostrng, device_report, get_device
 from scripts.trainer_annot import (
     network, LassoNetPrior, regularize_ld, calculate_pip, reformat_memo,
     save_object,
 )
 import scripts.generate_credible_sets as gen_cred
+from scripts.ld_regularisation import regularize_ld_cached
+import scripts.ld_regularisation as _ld_reg
 
 
 # ---------------------------------------------------------------------------
@@ -123,42 +125,88 @@ class LinearPrior(nn.Module):
 #
 #   V U        = LD[ind][:, ind] * w            (K, K)
 #   z^T U      = z[ind]^T * w                   (1, K)
-#   z^T Sig^-1 s = z^T s - (z^T U) inv (V s)
+#   V s        = z[ind]                         (K, 1)
 #
 # Algebraically identical to the dense form; floating-point results differ in
 # the last bits because the contraction order changes.
+#
+# NO LINEAR SOLVE. These pieces were written in terms of s = LD^-1 z, and the
+# only two things ever taken from s were
+#   V s = LD[ind, :] LD^-1 z = z[ind]   - an identity, not an approximation;
+#   z^T s                               - a constant per region: no gradient,
+#                                         and a common factor of every ABF,
+#                                         so it cancels in every PIP.
+# So s is never needed, and neither is the O(m_r^3) solve per region that
+# built it nor the O(K m_r) product per call that consumed it. The quadratic
+# forms below are therefore exactly what they were, up to float32 rounding
+# in LD^-1 z - which was the less accurate of the two routes.
 # ---------------------------------------------------------------------------
-def _woodbury_pieces(S, z, ld, n_sub, sigma_sq, cc, ind):
-    """Return (VU, zU, VS, zS) with no m_r x m_r intermediate."""
+def _woodbury_pieces(z, ld, n_sub, sigma_sq, cc, ind):
+    """Return (VU, zU, zA) with no m_r x m_r intermediate. zA = z[ind] is
+    V LD^-1 z; see the note above."""
     w = n_sub * sigma_sq * cc[ind]            # (K,) the non-zero entries of U
     VU = ld[ind][:, ind] * w.unsqueeze(0)     # (K, K)  == V @ U
     zU = (z[ind].squeeze(-1) * w).unsqueeze(0)  # (1, K) == z^T @ U
-    VS = torch.mm(ld[ind, :], S)              # (K, 1)  == V @ S
-    zS = torch.mm(z.T, S)                     # (1, 1)  == z^T @ S
-    return VU, zU, VS, zS
+    zA = z[ind].reshape(-1, 1)                # (K, 1)  == V @ LD^-1 z
+    return VU, zU, zA
 
 
-def _abf(S, z, ld, memo, n_sub, sigma_sq, cc, p0, K_C, eps):
-    id_sort = np.argsort(cpu(cc).data.numpy())[::-1][:K_C]
-    cc_t = cc[list(id_sort)]
-    ind = sorted(id_sort[cpu(torch.where(cc_t > eps)[0]).data.numpy()])
+def _tie_flag(cc, top_v, eps):
+    """1 if the K-th largest value (> eps) is shared with an unchosen variant:
+    torch.topk and np.argsort may then pick different variants, so the memo
+    key is taken from the host argsort (_host_sel) instead."""
+    kth = top_v[-1]
+    return ((kth > eps) & ((cc == kth).sum() != (top_v == kth).sum())).long()
+
+
+def _host_sel(cc, K_C, eps):
+    """sorted({j in top-K_C of cc by np.argsort : cc_j > eps}), on the host."""
+    cc_h = cpu(cc).data.numpy()
+    id_sort = np.argsort(cc_h)[::-1][:K_C]
+    return np.array(sorted(id_sort[cc_h[id_sort] > eps]), dtype=np.int64)
+
+
+def _abf_score(z, VUsel, sel, memo, key, n_sub, sigma_sq, p0):
+    """memo[key] = the log-ABF of configuration `sel`, given its LD block
+    VUsel = LD[sel][:, sel]; returns it as a tensor."""
+    w = n_sub * sigma_sq                      # U's non-zero entries
+    VU = VUsel * w                            # (K, K)  == V @ U
+    zU = (z[sel].squeeze(-1) * w).unsqueeze(0)  # (1, K) == z^T @ U
+    zA = z[sel].reshape(-1, 1)                # (K, 1)  == V @ LD^-1 z
+    eyeK = gpu_eye(len(key))
+    inv = torch.inverse(eyeK + VU)
+    # _abf's sigma_inv is U inv V (no identity term), so the quadratic form
+    # is (z^T U) inv (V LD^-1 z) = (z^T U) inv z[ind].
+    sigma2 = torch.mm(torch.mm(zU, inv), zA) / 2
+    sigma = eyeK + VU
+    prior = 1 - p0
+    prior[sel] = p0[sel]
+    res = -torch.logdet(sigma) / 2 + sigma2 + torch.sum(torch.log(prior))
+    memo[key] = float(res.detach().cpu().numpy().squeeze())
+    return res
+
+
+def _abf(z, ld, memo, n_sub, sigma_sq, cc, p0, K_C, eps, top=None):
+    """Populate memo[g] with the log-ABF of g = {j in top-K_C of cc : cc_j > eps}.
+
+    `top`: the caller's torch.topk(cc, K_C) indices, if it has them. The
+    selection is made on the device and crosses to the host once."""
+    if top is None:
+        top = torch.topk(cc, K_C).indices
+    top_v = cc[top]
+    sel = torch.sort(top[top_v > eps]).values
+    host = torch.cat([sel, _tie_flag(cc, top_v, eps).reshape(1)]).cpu().numpy()
+    if host[-1]:
+        ind = _host_sel(cc, K_C, eps)
+        sel = gpu(torch.from_numpy(ind))
+    else:
+        ind = host[:-1]
     ind_m = tuple(ind)
-    cc = gpu(torch.ones(len(z)))
     if len(ind) > 0:
         if ind_m in memo:
             return memo[ind_m]
-        VU, zU, VS, _ = _woodbury_pieces(S, z, ld, n_sub, sigma_sq, cc, ind)
-        eyeK = gpu(torch.eye(len(ind)))
-        inv = torch.inverse(eyeK + VU)
-        # _abf's sigma_inv is U inv V (no identity term), so the quadratic form
-        # is (z^T U) inv (V S) with no z^T S.
-        sigma2 = torch.mm(torch.mm(zU, inv), VS) / 2
-        sigma = eyeK + VU
-        prior = 1 - p0
-        prior[ind] = p0[ind]
-        res = -torch.logdet(sigma) / 2 + sigma2 + torch.sum(torch.log(prior))
-        memo[ind_m] = float(res.detach().cpu().numpy().squeeze())
-        return res
+        return _abf_score(z, ld[sel][:, sel], sel, memo, ind_m, n_sub,
+                          sigma_sq, p0)
     return None
 
 
@@ -208,7 +256,7 @@ def _abf(S, z, ld, memo, n_sub, sigma_sq, cc, p0, K_C, eps):
 # discovers a negligible share of new mass, M covers the posterior and the PIPs
 # are the posterior's, not the sampler's.
 # ---------------------------------------------------------------------------
-def _abf_at(S, z, ld, memo, n_sub, sigma_sq, p0, ind, mean_memo, _cap=10 ** 15):
+def _abf_at(z, ld, memo, n_sub, sigma_sq, p0, ind, mean_memo, _cap=10 ** 15):
     """ABF for an EXPLICIT configuration, on the post-`reformat_memo` scale.
 
     Identical formula to `_abf`; differs only in taking `ind` directly rather
@@ -223,20 +271,18 @@ def _abf_at(S, z, ld, memo, n_sub, sigma_sq, p0, ind, mean_memo, _cap=10 ** 15):
     if len(key) == 0:
         return None
     idx = list(key)
-    # `_woodbury_pieces` computes zS = torch.mm(z.T, S) unconditionally, which
-    # needs a MATRIX. The training path hands it Zc = Z.unsqueeze(1) (:381),
-    # but a region dict stores the 1-D Z that `_load_region` returns, and
-    # torch.mm on a 1-D z raises "self must be a matrix" on the first call -
-    # failing every region fit. Normalise here so either shape is accepted.
+    # The training path hands `_woodbury_pieces` Zc = Z.unsqueeze(1), but a
+    # region dict stores the 1-D Z that `_load_region` returns. Normalise here
+    # so either shape is accepted.
     if z.dim() == 1:
         z = z.unsqueeze(-1)
     cc = gpu(torch.ones(len(z)))
-    VU, zU, VS, _ = _woodbury_pieces(S, z, ld, n_sub, sigma_sq, cc, idx)
+    VU, zU, zA = _woodbury_pieces(z, ld, n_sub, sigma_sq, cc, idx)
     eyeK = gpu(torch.eye(len(idx)))
     inv = torch.inverse(eyeK + VU)
     # Same contraction as _abf: sigma_inv is U inv V, so the quadratic form is
-    # (z^T U) inv (V S) with no z^T S term.
-    sigma2 = torch.mm(torch.mm(zU, inv), VS) / 2
+    # (z^T U) inv z[ind].
+    sigma2 = torch.mm(torch.mm(zU, inv), zA) / 2
     prior = 1 - p0
     prior[idx] = p0[idx]
     ex = (-torch.logdet(eyeK + VU) / 2 + sigma2
@@ -247,7 +293,7 @@ def _abf_at(S, z, ld, memo, n_sub, sigma_sq, p0, ind, mean_memo, _cap=10 ** 15):
     return val
 
 
-def complete_posterior(memo, mean_memo, S, z, ld, n_sub, sigma_sq, p0, bp,
+def complete_posterior(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, bp,
                        n_seed=8, width=32, max_rounds=4, tol=1e-3, kmax=None):
     """Enlarge `memo` by add/delete/swap until new mass falls below `tol`.
 
@@ -313,7 +359,7 @@ def complete_posterior(memo, mean_memo, S, z, ld, n_sub, sigma_sq, p0, bp,
                             cand.append(tuple(sorted(g[:i] + g[i + 1:] + (j,))))
                 for c in cand:
                     if c and len(c) <= kmax and c not in memo:
-                        _abf_at(S, z, ld, memo, n_sub, sigma_sq, p0, c,
+                        _abf_at(z, ld, memo, n_sub, sigma_sq, p0, c,
                                 mean_memo)
                         added += 1
             after = float(sum(memo.values()))
@@ -384,32 +430,18 @@ def anchor_prior_mass(p0, mass, logit=None, eps=1e-7):
     return torch.clamp(scaled, eps, 1.0 - 1e-6)
 
 
-def _region_elbo(model, p_0, S, Z, LD, temp, n_samples, sigma_sq,
-                 n_sub, K_C, gamma, lambda_reg, memo):
-    """One region's differentiable loss (lik + kl + reg), populating `memo`.
-    Mirrors finemapper_lassonet.train's inner body; NO optimiser step here - the
-    joint loop sums these across regions and steps ONCE.
-
-    `p_0` is this region's slice of the SHARED prior head's output. The head is
-    now evaluated ONCE per optimiser step on every region's annotations
-    concatenated (see run_joint), rather than once per region: LassoNetPrior is
-    purely per-variant - every reduction in it is over the 2-logit axis, none
-    over the variant axis - so concatenating is exact and needs no padding."""
-    eps = gpu_ts(1e-7)
-    M = len(Z)
-    c, c1, c2, imp = model(temp, n_samples)          # region posterior psi_r
-
-    loss = gpu_ts(0.0)
-    lik_loss = gpu_ts(0.0)
+def _region_sample(model, p_0, Z, LD, temp, n_samples, sigma_sq,
+                   n_sub, K_C, gamma, memo):
+    """Phase 1 of a region's loss: the region's draws, their top-K_C, the memo
+    (through _abf) and the Woodbury pieces (VU, zU, zA) of each draw, which
+    _batched_log_likelihood then solves with every other region's."""
+    c, _, _, imp = model(temp, n_samples, lean=True)  # region posterior psi_r
     Zc = Z.unsqueeze(1)
-    valid_samples = 0
-    best_u, best_ind = None, None
-
+    draws = []
     for i in range(n_samples):
         u, ind = torch.topk(c[i], max(1, K_C))
         if ind.numel() == 0:
             continue
-        valid_samples += 1
         K_C_eff = ind.numel()
         cc = c[i]
         if gamma > 0:
@@ -420,27 +452,252 @@ def _region_elbo(model, p_0, S, Z, LD, temp, n_samples, sigma_sq,
             # its ~15,000 calls per scenario. The memo entry is already
             # detached, so this is numerically identical.
             with torch.no_grad():
-                _abf(S, Zc, LD, memo, n_sub, sigma_sq, cc, p_0, K_C_eff, gamma)
-        # Contracted Woodbury: no m_r x m_r matrix is formed. sigma_inv here
-        # carries the identity term, so the quadratic form is
-        #   z^T (I - U inv V) s = z^T s - (z^T U) inv (V s).
-        VU, zU, VS, zS = _woodbury_pieces(S, Zc, LD, n_sub, sigma_sq, cc, ind)
-        eyeKC = gpu(torch.eye(K_C_eff))
-        inv = torch.inverse(eyeKC + VU)
-        quad = zS - torch.mm(torch.mm(zU, inv), VS)
-        sigma = eyeKC + VU + 1e-6 * eyeKC
-        sigma2 = -quad / 2
-        log_likelihood = -torch.logdet(sigma) / 2 + sigma2
-        if not torch.isfinite(log_likelihood):
-            continue
-        lik_loss += -log_likelihood.squeeze()
-        loss += -log_likelihood.squeeze()
-        if (best_u is None) or (u.max() > best_u.max()):
-            best_u, best_ind = u, ind
+                _abf(Zc, LD, memo, n_sub, sigma_sq, cc, p_0, K_C_eff, gamma,
+                     top=ind)
+        VU, zU, zA = _woodbury_pieces(Zc, LD, n_sub, sigma_sq, cc, ind)
+        draws.append((u, ind, VU, zU, zA))
+    return dict(imp=imp, p_0=p_0, c=c, draws=draws)
 
+
+def _sample_regions_host(reg, p0s, K_Cs, temp, n_samples, sigma_sq, gamma,
+                         scratch):
+    """_region_sample for every region of a chunk whose LD is a HostLD: the
+    same draws, memo entries and Woodbury pieces, with one device-to-host
+    copy (indices, masks, tie flags) and one host-to-device copy (the
+    gathered LD blocks) per call."""
+    dev = p0s[0].device
+    pin = dev.type == 'cuda'
+    eps = gamma
+    # 1. Networks and top-K on the device.
+    pre, bits = [], []
+    for r, p_0, K_C in zip(reg, p0s, K_Cs):
+        c, _, _, imp = r['model'](temp, n_samples, lean=True)
+        draws = []
+        for i in range(n_samples):
+            u, ind = torch.topk(c[i], max(1, K_C))
+            if ind.numel() == 0:
+                continue
+            cc = c[i]
+            bits.append(ind)
+            if gamma > 0:
+                with torch.no_grad():         # as _abf's selection
+                    top_v = cc[ind]
+                    bits.append((top_v > eps).long())
+                    bits.append(_tie_flag(cc, top_v, eps).reshape(1))
+            draws.append((u, ind, cc))
+        pre.append((r, p_0, c, imp, draws))
+    host = torch.cat(bits).cpu().numpy() if bits else np.zeros(0, np.int64)
+
+    # 2. On the host: the memo misses, in draw order (a key repeated within a
+    # region is scored once), then every LD block.
+    Kmax = max([len(d[1]) for _, _, _, _, ds in pre for d in ds] or [1])
+    n_draw = sum(len(ds) for _, _, _, _, ds in pre)
+    plan, misses, at = [], [], 0
+    for r, p_0, c, imp, draws in pre:
+        new_keys = set()
+        for (u, ind, cc) in draws:
+            K = len(ind)
+            ind_h = host[at:at + K]; at += K
+            plan.append((ind_h,))
+            if gamma > 0:
+                mask = host[at:at + K].astype(bool); at += K
+                tie = host[at]; at += 1
+                if tie:
+                    sel_h = _host_sel(cc, K, eps)
+                    pos = None                # not a subset of ind: read it
+                else:
+                    pos = np.flatnonzero(mask)
+                    pos = pos[np.argsort(ind_h[pos], kind='stable')]
+                    sel_h = ind_h[pos]        # == sorted(ind[mask])
+                key = tuple(sel_h)
+                if len(sel_h) > 0 and key not in r['memo'] \
+                        and key not in new_keys:
+                    new_keys.add(key)
+                    misses.append((r, p_0, sel_h, key, len(plan) - 1, pos))
+    n_blk = n_draw + len(misses)
+    Kmax = max([Kmax] + [len(m[2]) for m in misses])
+    buf = torch.empty((n_blk, Kmax, Kmax), dtype=torch.float32,
+                      pin_memory=pin)
+    ibuf = torch.zeros((max(1, len(misses)), Kmax), dtype=torch.int64,
+                       pin_memory=pin)
+    buf_np, ibuf_np = buf.numpy(), ibuf.numpy()
+    j = 0
+    for (r, p_0, c, imp, draws) in pre:
+        for _ in draws:
+            r['LD'].gather(plan[j][0], buf_np[j], scratch)
+            j += 1
+    for m, (r, p_0, sel_h, key, jd, pos) in enumerate(misses):
+        k = len(sel_h)
+        if pos is None:
+            r['LD'].gather(sel_h, buf_np[n_draw + m], scratch)
+        else:                     # a sub-block of its draw's block
+            buf_np[n_draw + m, :k, :k] = buf_np[jd][np.ix_(pos, pos)]
+        ibuf_np[m, :k] = sel_h
+    blocks = buf.to(dev, non_blocking=pin)
+    sels = ibuf.to(dev, non_blocking=pin)
+
+    # 3. The memo misses, scored as _abf scores them.
+    with torch.no_grad():
+        for m, (r, p_0, sel_h, key, jd, pos) in enumerate(misses):
+            k = len(sel_h)
+            _abf_score(r['Zc'], blocks[n_draw + m, :k, :k], sels[m, :k],
+                       r['memo'], key, r['N'], sigma_sq, p_0)
+
+    # 4. The Woodbury pieces, as _woodbury_pieces forms them.
+    states, j = [], 0
+    for (r, p_0, c, imp, draws) in pre:
+        out = []
+        Zc = r['Zc']
+        for (u, ind, cc) in draws:
+            K = len(ind)
+            w = r['N'] * sigma_sq * cc[ind]
+            VU = blocks[j, :K, :K] * w.unsqueeze(0)
+            zU = (Zc[ind].squeeze(-1) * w).unsqueeze(0)
+            zA = Zc[ind].reshape(-1, 1)
+            out.append((u, ind, VU, zU, zA))
+            j += 1
+        states.append(dict(imp=imp, p_0=p_0, c=c, draws=out))
+    return states
+
+
+def _batched_log_likelihood(VUs, zUs, zAs, pad_to=None):
+    """Log-likelihood of every (region, draw) system at once, shape (B,).
+
+    Contracted Woodbury, as in the per-draw form: the constant z^T LD^-1 z is
+    dropped (it moves no gradient and cancels in every PIP). Systems smaller
+    than the largest are padded with an identity block, which adds nothing.
+    A system with a non-finite input is solved as the identity and returns
+    NaN, so the caller masks it out without NaN reaching any gradient.
+
+    pad_to=(B, K): pad to at least K and to a batch of B identity systems.
+    The batched kernels choose their algorithm by batch size, so padding
+    each region chunk to the whole step's batch keeps results bit-identical
+    to the unchunked step."""
+    Ks = [v.shape[0] for v in VUs]
+    n_real = len(Ks)
+    Kmax = max(Ks)
+    if pad_to is not None:
+        Kmax = max(Kmax, int(pad_to[1]))
+    dev = VUs[0].device
+    eye = torch.eye(Kmax, device=dev, dtype=VUs[0].dtype)
+    if all(k == Kmax for k in Ks):
+        VU = torch.stack(VUs)                        # (B, K, K)
+        zU = torch.stack(zUs)                        # (B, 1, K)
+        zA = torch.stack(zAs)                        # (B, K, 1)
+        jitter = 1e-6 * eye
+    else:
+        F_ = torch.nn.functional
+        VU = torch.stack([F_.pad(v, (0, Kmax - k, 0, Kmax - k))
+                          for v, k in zip(VUs, Ks)])
+        zU = torch.stack([F_.pad(v, (0, Kmax - k)) for v, k in zip(zUs, Ks)])
+        zA = torch.stack([F_.pad(v, (0, 0, 0, Kmax - k))
+                          for v, k in zip(zAs, Ks)])
+        mask = torch.stack([(torch.arange(Kmax, device=dev) < k).to(eye.dtype)
+                            for k in Ks])            # (B, K)
+        jitter = 1e-6 * torch.diag_embed(mask)
+    n_pad = (int(pad_to[0]) - n_real) if pad_to is not None else 0
+    if n_pad > 0:
+        VU = torch.cat([VU, VU.new_zeros((n_pad, Kmax, Kmax))])
+        zU = torch.cat([zU, zU.new_zeros((n_pad, 1, Kmax))])
+        zA = torch.cat([zA, zA.new_zeros((n_pad, Kmax, 1))])
+        if jitter.dim() == 3:
+            jitter = torch.cat([jitter, jitter.new_zeros((n_pad, Kmax, Kmax))])
+    ok = (torch.isfinite(VU).flatten(1).all(1) & torch.isfinite(zU).flatten(1).all(1)
+          & torch.isfinite(zA).flatten(1).all(1))     # (B,)
+    okm = ok.view(-1, 1, 1)
+    VU = torch.where(okm, VU, torch.zeros_like(VU))
+    zU = torch.where(okm, zU, torch.zeros_like(zU))
+    zA = torch.where(okm, zA, torch.zeros_like(zA))
+    A = eye + VU
+    inv = torch.inverse(A)
+    quad = -torch.bmm(torch.bmm(zU, inv), zA).reshape(-1)
+    sigma = A + jitter
+    sigma2 = -quad / 2
+    ll = -torch.logdet(sigma) / 2 + sigma2
+    ll = torch.where(ok, ll, torch.full_like(ll, math.nan))
+    return ll[:n_real] if n_pad > 0 else ll
+
+
+# Variants per region chunk on CUDA (unless options['region_chunk'] is set).
+REGION_CHUNK_VARIANTS = 262144
+
+
+def region_chunks(options, reg, device=None):
+    """(start, end) region ranges; each runs its forward and backward before
+    the next. options['region_chunk'] > 0 is regions per chunk; 0 (auto) cuts
+    contiguous chunks of at most REGION_CHUNK_VARIANTS variants on CUDA (a
+    larger region is a chunk of its own) and keeps one chunk elsewhere, since
+    only the CUDA path is padded to stay bit-identical."""
+    R = len(reg)
+    c = int(options.get('region_chunk', 0) or 0)
+    if c > 0:
+        c = min(c, R)
+        return [(c0, min(c0 + c, R)) for c0 in range(0, R, c)]
+    if device is not None and torch.device(device).type != 'cuda':
+        return [(0, R)]
+    budget = REGION_CHUNK_VARIANTS
+    bounds, c0, n = [], 0, 0
+    for i, r in enumerate(reg):
+        bp = int(r['bp'])
+        if i > c0 and n + bp > budget:
+            bounds.append((c0, i))
+            c0, n = i, 0
+        n += bp
+    bounds.append((c0, R))
+    return bounds
+
+
+# Rows per head chunk on CUDA (52 MB at width 200), unless options['head_chunk'] is set.
+HEAD_CHUNK_ROWS = 65536
+
+
+def head_chunk_size(options, device=None):
+    """Rows per chunk of the LassoNet head in training (LassoNetPrior's
+    row_chunk); 0 = unchunked. options['head_chunk'] > 0 as given; 0 (auto) is
+    HEAD_CHUNK_ROWS on CUDA and unchunked elsewhere."""
+    if options.get('prior_head') == 'linear':
+        return 0
+    c = int(options.get('head_chunk', 0) or 0)
+    if c > 0:
+        return c
+    if device is not None and torch.device(device).type != 'cuda':
+        return 0
+    return HEAD_CHUNK_ROWS
+
+
+def _best_draw(umax, fin):
+    """On the device, the index (0-d tensor) the sequential scan
+        for each finite k: if best is None or umax[k] > umax[best]: best = k
+    picks (first of tied maxima; a NaN never wins); -1 if none is finite."""
+    best = torch.full((), -1, dtype=torch.long, device=umax.device)
+    best_val = torch.full((), math.nan, dtype=umax.dtype, device=umax.device)
+    for k in range(umax.shape[0]):
+        take = fin[k] & ((best < 0) | (umax[k] > best_val))
+        best = torch.where(take, torch.full_like(best, k), best)
+        best_val = torch.where(take, umax[k], best_val)
+    return best
+
+
+def _region_finish(st, ll, lambda_reg):
+    """Phase 2 of a region's loss from its draws' log-likelihoods `ll`. A
+    non-finite draw is masked out of the loss and the best-draw choice on the
+    device; if none is finite, the first draw's top-K is used."""
+    eps = gpu_const(1e-7)
+    p_0, imp, draws = st['p_0'], st['imp'], st['draws']
+    loss = gpu_const(0.0)
+    valid_samples = len(draws)
     if valid_samples == 0:
-        best_ind = torch.topk(c[0], 1).indices
+        best_ind = torch.topk(st['c'][0], 1).indices
         valid_samples = 1
+    else:
+        fin = torch.isfinite(ll)
+        loss = loss + torch.sum(torch.where(fin, -ll, torch.zeros_like(ll)))
+        if len(draws) == 1:
+            best_ind = draws[0][1]
+        else:
+            umax = torch.stack([d[0].max() for d in draws])
+            best = _best_draw(umax, fin).clamp(min=0)
+            best_ind = torch.stack([d[1] for d in draws])[best]
 
     x2 = imp[best_ind]
     x1 = p_0[best_ind]
@@ -449,7 +706,28 @@ def _region_elbo(model, p_0, S, Z, LD, temp, n_samples, sigma_sq,
     reg_loss = lambda_reg * torch.sum(p_0 ** 2)
 
     region_loss = (loss / valid_samples) + kl_loss + reg_loss
-    return region_loss, p_0
+    return region_loss
+
+
+def _region_elbo(model, p_0, Z, LD, temp, n_samples, sigma_sq,
+                 n_sub, K_C, gamma, lambda_reg, memo):
+    """One region's differentiable loss (lik + kl + reg), populating `memo`.
+    Mirrors finemapper_lassonet.train's inner body; NO optimiser step here - the
+    joint loop sums these across regions and steps ONCE.
+
+    `p_0` is this region's slice of the SHARED prior head's output. The head is
+    now evaluated ONCE per optimiser step on every region's annotations
+    concatenated (see run_joint), rather than once per region: LassoNetPrior is
+    purely per-variant - every reduction in it is over the 2-logit axis, none
+    over the variant axis - so concatenating is exact and needs no padding.
+
+    The joint loop runs these phases over many regions at once; this is the
+    same sequence for one region."""
+    st = _region_sample(model, p_0, Z, LD, temp, n_samples, sigma_sq,
+                        n_sub, K_C, gamma, memo)
+    ll = (_batched_log_likelihood(*zip(*[d[2:] for d in st['draws']]))
+          if st['draws'] else None)
+    return _region_finish(st, ll, lambda_reg), p_0
 
 
 # ---------------------------------------------------------------------------
@@ -535,7 +813,7 @@ def rss_rescale_z(Z, n, mode='null'):
     where z^2 is an appreciable fraction of n -- exactly the regime that breaks
     the model's assumption.
 
-    Applied to Z before `network(...)`, before S = LD^-1 Z and before the
+    Applied to Z before `network(...)`, and before the
     region dict is built, so the trainer, generate_credible_sets' sweep and
     posterior completion all see ONE consistent z.
 
@@ -584,16 +862,124 @@ def rss_rescale_z(Z, n, mode='null'):
     return Z * torch.sqrt(ref / (z2 + n - 2.0))
 
 
-def _load_region(z_path, ld_path, annot_path):
+# ---------------------------------------------------------------------------
+# Regularised LD kept on the host and read on demand from the LD cache.
+#
+# Training reads a region's LD only as K_C x K_C sub-blocks, so with an LD
+# cache each region keeps an open file on its cached matrix and every step
+# reads just the rows a draw needs (through the OS page cache), gathers the
+# block on the host and uploads every region's blocks in one copy.
+# Post-processing uploads one region's full LD at a time. The values are the
+# same float32 entries, so every result is bit-identical.
+# ---------------------------------------------------------------------------
+# os.preadv (POSIX) reads at an offset in one call; elsewhere seek + readinto.
+_PREADV = hasattr(os, 'preadv')
+
+
+class HostLD:
+    """A cached regularised LD matrix read by rows on demand.
+
+    open() returns None unless the file is a C-ordered, square, float32 .npy
+    of exactly the expected size, in which case the caller keeps the device
+    copy instead."""
+
+    def __init__(self, path, f, offset, p):
+        self.path, self._f, self.offset, self.p = path, f, offset, p
+        self.shape = (p, p)
+
+    @classmethod
+    def open(cls, path, p):
+        try:
+            f = open(path, 'rb', buffering=0)
+        except OSError:
+            return None
+        try:
+            version = np.lib.format.read_magic(f)
+            if version == (1, 0):
+                shape, fortran, dtype = np.lib.format.read_array_header_1_0(f)
+            elif version == (2, 0):
+                shape, fortran, dtype = np.lib.format.read_array_header_2_0(f)
+            else:
+                raise ValueError(version)
+            offset = f.tell()
+            ok = (not fortran and dtype == np.dtype('<f4')
+                  and tuple(shape) == (p, p)
+                  and os.fstat(f.fileno()).st_size == offset + 4 * p * p)
+        except (OSError, ValueError):
+            ok = False
+        if not ok:
+            f.close()
+            return None
+        return cls(path, f, offset, p)
+
+    def _pread(self, off, mv):
+        f, got, n_want = self._f, 0, len(mv)
+        while got < n_want:
+            if _PREADV:
+                n = os.preadv(f.fileno(), [mv[got:]], off + got)
+            else:
+                f.seek(off + got)
+                n = f.readinto(mv[got:])
+            if not n:
+                raise IOError(f"short read from {self.path}")
+            got += n
+
+    def gather(self, idx, out, scratch):
+        """out[a, b] = LD[idx[a], idx[b]], reading only the columns
+        [min idx, max idx] of each row; scratch holds >= k * p float32."""
+        k = len(idx)
+        lo = int(idx.min())
+        w = int(idx.max()) + 1 - lo
+        rows = scratch[:k * w].reshape(k, w)
+        base, rb = self.offset + 4 * lo, 4 * self.p
+        for a in range(k):
+            self._pread(base + rb * int(idx[a]), memoryview(rows[a]).cast('B'))
+        out[:k, :k] = rows[:, idx - lo]
+        return out
+
+    def load(self):
+        """The full matrix on the device, as regularize_ld_cached returns it."""
+        return gpu(torch.from_numpy(np.load(self.path)))
+
+    def close(self):
+        self._f.close()
+
+
+def _load_region(z_path, ld_path, annot_path, ld_cache='', ld_on_host=False,
+                 annot_on_host=False):
+    """`ld_on_host` (with `ld_cache`): return the LD as a HostLD on its cache
+    file, not a device tensor. `annot_on_host`: return the annotations on the
+    host (run_joint places them)."""
     names = list(pd_read_col0(z_path))
     Z = gpu_t(pd_read(z_path)[:, 1].astype(float))
     if torch.max(Z) == torch.inf:
         Z[torch.where(Z == torch.inf)[0]] = 200
-    LD = gpu(torch.from_numpy(read_ld(ld_path)))
-    v = gpu_t(pd_read_annot(annot_path)[:, 1:].astype(float))
+    ld_np = read_ld(ld_path)
+    v = torch.tensor(pd_read_annot(annot_path)[:, 1:].astype(float)).float()
+    if not annot_on_host:
+        v = gpu(v)
     if torch.max(v) == torch.inf:
         v[torch.where(v == torch.inf)[0]] = 200
-    return names, Z, regularize_ld(LD), v
+    if ld_cache and ld_on_host:
+        path = _ld_reg.cache_path(ld_np, ld_cache)
+        h = HostLD.open(path, ld_np.shape[0])
+        if h is None:
+            # Not cached yet: compute and write it; keep the device copy if
+            # the file still will not open.
+            LD = regularize_ld_cached(ld_np, ld_cache)
+            h = HostLD.open(path, ld_np.shape[0])
+            if h is None:
+                print(f"\n WARNING: LD cache file {path} did not open; keeping "
+                      "this region's LD on the device")
+                return names, Z, LD, v
+            del LD
+        return names, Z, h, v
+    if ld_cache:
+        # Bit-identical to the branch below; it skips the O(m^3)
+        # regularisation for any LD block already seen. See
+        # regularize_ld_cached.
+        return names, Z, regularize_ld_cached(ld_np, ld_cache), v
+    return names, Z, regularize_ld(gpu(torch.from_numpy(ld_np))), v
 
 
 # small pandas readers kept local to avoid re-importing in hot code
@@ -666,34 +1052,63 @@ def run_joint(options):
     # --- load every region + build region-specific state --------------------
     reg = []
     m_annots = None
+    # With an LD cache the LD stays on the host (HostLD); without one, on
+    # the device.
+    ld_cache = options.get('ld_cache', '')
+    ld_on_host = bool(ld_cache)
+    loaded = []
     for rc in regions_cfg:
-        names, Z, LD, v = _load_region(rc['z'], rc['LD'], rc['annot'])
+        names, Z, LD, v = _load_region(rc['z'], rc['LD'], rc['annot'],
+                                       ld_cache, ld_on_host=ld_on_host,
+                                       annot_on_host=True)
+        loaded.append((rc, names, Z, LD, v))
+    if ld_on_host and not all(isinstance(x[3], HostLD) for x in loaded):
+        # A cache file would not open: keep every region on the device.
+        ld_on_host = False
+        loaded = [(rc, names, Z, (LD.load() if isinstance(LD, HostLD) else LD), v)
+                  for rc, names, Z, LD, v in loaded]
+    for rc, names, Z, LD, v in loaded:
         # Put z on a common residual scale BEFORE anything derives from it:
-        # `network` below, S = LD^-1 Z, the training memo, gen_cred's sweep and
-        # posterior completion must all see the same z. See rss_rescale_z.
+        # `network` below, the training memo, gen_cred's sweep and posterior
+        # completion must all see the same z. See rss_rescale_z.
         Z = rss_rescale_z(Z, rc['N'], options.get('rss_z_rescale', 'null'))
         if m_annots is None:
             m_annots = v.shape[1]
         elif v.shape[1] != m_annots:
             raise ValueError(f"annotation count differs across regions: "
                              f"{v.shape[1]} vs {m_annots}")
-        model = gpu(network(len(Z), [1] + NN, 3, LD, Z))
-        # solve(A, b) rather than inverse(A) @ b: same result, ~3x fewer flops
-        # and better conditioned.
-        S = torch.linalg.solve(LD, Z.unsqueeze(1))
-        reg.append(dict(names=names, Z=Z, LD=LD, v=v, model=model, S=S,
+        # network keeps its LD argument as self.A but never reads it.
+        model = gpu(network(len(Z), [1] + NN, 3,
+                            None if ld_on_host else LD, Z))
+        # No S = LD^-1 Z: nothing needs it (see _woodbury_pieces), and it was
+        # an O(m_r^3) solve per region.
+        reg.append(dict(names=names, Z=Z, LD=LD, v=v, model=model,
                         memo={}, bp=len(Z), N=rc['N'], target=rc['target'],
-                        z=rc['z'], LD_path=rc['LD']))
+                        z=rc['z'], LD_path=rc['LD'], Zc=Z.unsqueeze(1)))
+    del loaded
+    scratch = None
+    if ld_on_host:
+        _kmax = max(min(r['bp'], options['sparse_concrete']) for r in reg)
+        scratch = np.empty(max(1, _kmax) * max(r['bp'] for r in reg),
+                           dtype=np.float32)
 
     # --- annotations of every region, concatenated ONCE ----------------------
     # The shared head is applied per variant, so evaluating it on the stacked
     # (sum_r m_r, d) matrix and slicing gives exactly the same p_0 as calling it
     # per region, with one dispatch per step instead of R. `offs` holds the
     # split points.
+    # Under a CUDA LassoNet head v_all stays in pinned host memory and the
+    # head uploads it a row chunk at a time; otherwise it is uploaded once.
     v_all = torch.cat([r['v'] for r in reg], dim=0)
+    dev = torch.device(get_device())
+    annot_on_host = dev.type == 'cuda' and options['prior_head'] != 'linear'
+    v_all = v_all.pin_memory() if annot_on_host else gpu(v_all)
     offs, _acc = [], 0
     for r in reg:
         offs.append((_acc, _acc + r['bp'])); _acc += r['bp']
+    # Keep each region's annotations only as a view into v_all.
+    for r, (lo, hi) in zip(reg, offs):
+        r['v'] = v_all[lo:hi]
 
     # --- ONE shared prior head phi ------------------------------------------
     if options['prior_head'] == 'linear':
@@ -720,30 +1135,84 @@ def run_joint(options):
 
     # --- JOINT training loop: equal-weight mean over regions, ONE step ------
     from tqdm.auto import tqdm
+    sigma_sq_t = gpu_ts(sigma_sq)
+    prior_mass = options.get('prior_mass', 0.0)
+    chunks = region_chunks(options, reg, dev)
+    head_kw = {}
+    _hc = head_chunk_size(options, dev)
+    if _hc > 0:
+        head_kw['row_chunk'] = _hc
+        print(f"[joint] prior head in chunks of {_hc} variants")
+    chunked = len(chunks) > 1
+    # Pad every chunk's batched solve to the whole step's batch (bit-identity).
+    pad_to = ((n_samples * R,
+               max(max(1, min(r['bp'], options['sparse_concrete'])) for r in reg))
+              if chunked else None)
+    print(f"[joint] {len(chunks)} region chunks per step (at most "
+          f"{max(hi - lo for lo, hi in chunks)} regions per backward)")
     for n in tqdm(range(n_epochs + 1), desc="joint"):
         temp = torch.max(temp_lb, gpu_ts(np.exp(-0.0001 * n)))
         opt.zero_grad()
-        total = gpu_ts(0.0)
         # ONE evaluation of the shared head for the whole scenario, then slice.
-        _, _, _, p0_all = prior_head(v_all, temp, 1, p0_only=True)
+        _, _, _, p0_all = prior_head(v_all, temp, 1, p0_only=True, **head_kw)
         # The head sees every region's annotations concatenated, so the
         # logit must be sliced per region exactly as p0_all is: the
         # anchor is a PER-REGION budget, and a softmax over the whole
         # concatenation would instead split one budget across regions.
         logit_all = getattr(prior_head, 'last_logit', None)
-        for i, r in enumerate(reg):
-            K_C = min(r['bp'], options['sparse_concrete'])
-            lo, hi = offs[i]
-            region_loss, _ = _region_elbo(
-                r['model'],
-                anchor_prior_mass(p0_all[lo:hi], options.get('prior_mass', 0.0),
-                                  logit=(logit_all[lo:hi]
-                                         if logit_all is not None else None)),
-                r['S'], r['Z'], r['LD'],
-                temp, n_samples, gpu_ts(sigma_sq), r['N'], K_C, gamma,
-                lambda_reg, r['memo'])
-            total = total + region_loss / R          # EQUAL weight per region
-        total.backward()
+        # Each region chunk runs its own backward into detached leaves of the
+        # head's outputs; the head then runs one backward with their summed
+        # grads, giving the gradients of a single backward over all regions.
+        if chunked:
+            p0_src = p0_all.detach().requires_grad_()
+            lg_src = (logit_all.detach().requires_grad_()
+                      if logit_all is not None and logit_all.requires_grad
+                      else logit_all)
+        else:
+            p0_src, lg_src = p0_all, logit_all
+        for c0, c1 in chunks:
+            creg = reg[c0:c1]
+            coffs = offs[c0:c1]
+            p0s = [anchor_prior_mass(p0_src[lo:hi], prior_mass,
+                                     logit=(lg_src[lo:hi]
+                                            if lg_src is not None else None))
+                   for lo, hi in coffs]
+            # Phase 1: draws, top-K, memo, Woodbury pieces.
+            if ld_on_host:
+                states = _sample_regions_host(
+                    creg, p0s, [min(r['bp'], options['sparse_concrete'])
+                                for r in creg],
+                    temp, n_samples, sigma_sq_t, gamma, scratch)
+            else:
+                states = [_region_sample(
+                    r['model'], p_0, r['Z'], r['LD'], temp, n_samples,
+                    sigma_sq_t, r['N'], min(r['bp'], options['sparse_concrete']),
+                    gamma, r['memo']) for r, p_0 in zip(creg, p0s)]
+            # Phase 2: every system of the chunk in one batched solve, then
+            # each region's loss.
+            pieces = [d[2:] for st in states for d in st['draws']]
+            ll_all = (_batched_log_likelihood(*zip(*pieces), pad_to=pad_to)
+                      if pieces else None)
+            total = gpu_const(0.0)
+            at = 0
+            for st in states:
+                nd = len(st['draws'])
+                region_loss = _region_finish(
+                    st, ll_all[at:at + nd] if nd else None, lambda_reg)
+                at += nd
+                total = total + region_loss / R      # EQUAL weight per region
+            total.backward()
+            del states, pieces, ll_all, total, region_loss, p0s
+        if chunked:
+            outs = [(p0_all, p0_src.grad)]
+            if lg_src is not None and lg_src is not logit_all:
+                outs.append((logit_all, lg_src.grad))
+            outs = [(o, g) for o, g in outs if g is not None]
+            if outs:
+                torch.autograd.backward([o for o, _ in outs],
+                                        [g for _, g in outs])
+            del p0_src, lg_src, outs
+        del p0_all, logit_all
         opt.step()
         scheduler.step()
         # proximal L1 + hierarchy on the SHARED head, once per step (no-ops for linear)
@@ -751,8 +1220,11 @@ def run_joint(options):
         prior_head.apply_hierarchy_constraint()
 
     # --- per-region outputs: save res + generate credible sets --------------
+    for r in reg:
+        r['model'].release_graphs()
     prior_head.eval()
     for r in reg:
+        LD = r['LD'].load() if ld_on_host else r['LD']
         with torch.no_grad():
             _, _, _, p_0 = prior_head(r['v'], temp, 1)
             # This call is already per region, so last_logit needs no slicing.
@@ -770,8 +1242,8 @@ def run_joint(options):
             completion = complete_posterior(
                 # Zc, not Z: `_woodbury_pieces` needs a matrix, and training
                 # passes Z.unsqueeze(1) for exactly this reason (:381).
-                r['memo'], mean_memo, r['S'], r['Z'].unsqueeze(1),
-                r['LD'], r['N'],
+                r['memo'], mean_memo, r['Z'].unsqueeze(1),
+                LD, r['N'],
                 gpu_ts(sigma_sq), p_0, r['bp'],
                 n_seed=int(options.get('completion_seeds', 8)),
                 width=int(options.get('completion_width', 32)),
@@ -824,9 +1296,8 @@ def run_joint(options):
             'sigma_sq': sigma_sq, 'n_sub': r['N'], 'target': r['target'],
             'names': r['names'], 'key_thres': options['key_thres'],
             # hand over what we already hold: saves a second text parse of the
-            # LD matrix, a second eigendecomposition and a second m_r x m_r
-            # solve, per region.
-            'Z_t': r['Z'], 'LD_t': r['LD'], 'S_t': r['S'],
+            # LD matrix and a second eigendecomposition, per region.
+            'Z_t': r['Z'], 'LD_t': LD,
             # The SAME p_0 the training memo was scored and normalised
             # with. Without it generate_credible_sets falls back to a
             # uniform prior and the annotations never reach the PIPs.
@@ -843,6 +1314,9 @@ def run_joint(options):
             'purity': options.get('purity', 0.0),
         }
         gen_cred.main(gen_opts)
+        if ld_on_host:
+            r['LD'].close()
+        del gen_opts, LD
 
     # --- save the shared prior head (for inspection / reuse) ----------------
     if options.get('save_prior_weights'):

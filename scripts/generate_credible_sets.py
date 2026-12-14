@@ -100,7 +100,7 @@ def find_cond_prob_constrained_causal(given, n_caus, M, bp):
 
 
 def cond_stepwise_causal(M, mean_memo, pip, prior_causal, threshold, Z, LD,\
-                         n_sub, sigma_sq, p0, S, bp, allow_dup):
+                         n_sub, sigma_sq, p0, bp, allow_dup):
     """ Create key set.
     """
 
@@ -113,7 +113,7 @@ def cond_stepwise_causal(M, mean_memo, pip, prior_causal, threshold, Z, LD,\
 
     for nn in range(prior_causal-1):
 
-        add(M, mean_memo, Z, LD, n_sub, sigma_sq, p0, S, sorted(start_set[:]), range(bp))
+        add(M, mean_memo, Z, LD, n_sub, sigma_sq, p0, sorted(start_set[:]), range(bp))
 
         if allow_dup:
             new_index_snp, index_prob,_ = find_cond_prob_constrained_causal(start_set, nn+2, M, bp)
@@ -180,7 +180,7 @@ def find_credible_set(LD, M, start_set, bp, ths, prob_ths, allow_dup, options):
     return cred_set, cred_prob
 
 
-def abf( z, ld, memo, mean_memo, n_sub, sigma_sq, p0, ind, S):
+def abf( z, ld, memo, mean_memo, n_sub, sigma_sq, p0, ind):
     '''
     Aproximate bayes factor calculation.
 
@@ -194,7 +194,6 @@ def abf( z, ld, memo, mean_memo, n_sub, sigma_sq, p0, ind, S):
     sigma_sq : Variance
     p0 : Prior
     ind : indices of causal configurations
-    S : \Sigma^{-1}z
 
     '''
     z = z.unsqueeze(1)
@@ -213,7 +212,9 @@ def abf( z, ld, memo, mean_memo, n_sub, sigma_sq, p0, ind, S):
         w              = n_sub * sigma_sq * cc[ind]           # (K,)
         VU             = ld[ind][:, ind] * w.unsqueeze(0)     # (K, K) == V @ U
         zU             = (z[ind].squeeze(-1) * w).unsqueeze(0)  # (1, K) == z^T @ U
-        VS             = torch.mm(ld[ind, :], S)              # (K, 1) == V @ S
+        # V LD^-1 z = LD[ind, :] LD^-1 z = z[ind] exactly; see
+        # joint_trainer._woodbury_pieces for why no solve is needed.
+        VS             = z[ind].reshape(-1, 1)                # (K, 1)
         eyeK           = gpu(torch.eye(len(ind)))
         inv            = torch.inverse(eyeK + VU)
         sigma          = eyeK + VU
@@ -238,9 +239,9 @@ def abf( z, ld, memo, mean_memo, n_sub, sigma_sq, p0, ind, S):
     else:
         return
 
-def delete(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, S, st_Set, search_Set):
+def delete(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, st_Set, search_Set):
 
-        abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, st_Set, S)
+        abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, st_Set)
 
         K = list(st_Set)
 
@@ -248,12 +249,101 @@ def delete(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, S, st_Set, search_Set):
             kk = K[:]
             kk.pop(i)
             kk = sorted(kk)
-            abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, kk,S)
+            abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, kk)
         return
 
-def add(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, S, st_Set, search_set):
+def add(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, st_Set, search_set):
+    """Score st_Set and every st_Set + {j}, j in search_set, into `memo`.
 
-        abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, st_Set, S)
+    Same contract as `add_loop` (the original, kept as the reference): writes
+    exactly the keys it would, in the same order, and never overwrites a key
+    already present. Instead of one `abf` call per candidate - |search_set|
+    sequential sets of ~15 tiny kernels plus a host sync each, which made this
+    ~85% of credible-set time and slower on GPU than CPU - every candidate is
+    scored at once with a rank-1 Schur complement on the current set A.
+
+    With w = n_sub * sigma_sq, M_A = I + w R_AA (symmetric), a = w z,
+    b = z (what abf calls VS: V LD^-1 z = z[ind] exactly, so no solve),
+    u_j = w R_Aj, c_j = 1 + w R_jj and G = M_A^-1 [u_j]:
+
+        s_j            = c_j - u_j' G_j                       (Schur complement)
+        logdet M_A+j   = logdet M_A + log s_j
+        a' M^-1 b      = a_A' M_A^-1 b_A
+                         + (a_j - u_j' M_A^-1 a_A)(b_j - u_j' M_A^-1 b_A) / s_j
+        log prior      = sum log(1 - p0) + sum_{i in A+j} logit(p0_i)
+
+    O(|A|^2 p) in a handful of batched ops. Computed in float64: the old path
+    ran in float32, and I + w R_AA with w ~ 4,500 is badly conditioned for
+    near-collinear pairs, so float64 is closer to the exact value, not just
+    different from the old one.
+    """
+    K = sorted(int(i) for i in st_Set)
+    cand = [int(i) for i in search_set]
+    dev = ld.device
+    f64 = torch.float64
+    w = float(n_sub) * float(sigma_sq)
+    cap = math.log(10 ** 15)
+
+    p0d = p0.reshape(-1).to(f64)
+    log1m = torch.log1p(-p0d)
+    logit = torch.log(p0d) - log1m
+    base = float(log1m.sum()) - float(mean_memo)
+
+    zz = z.reshape(-1).to(f64)
+    a = w * zz                                       # z^T U, all variants
+    b = zz                                           # V LD^-1 z, all variants
+    c = 1.0 + w * torch.diagonal(ld).to(f64)
+
+    k = len(K)
+    if k:
+        A = torch.tensor(K, device=dev)
+        M_A = torch.eye(k, dtype=f64, device=dev) + w * ld[A][:, A].to(f64)
+        L = torch.linalg.cholesky(M_A)
+        logdet_A = 2.0 * float(torch.log(torch.diagonal(L)).sum())
+        alpha = torch.cholesky_solve(a[A].unsqueeze(1), L)        # M_A^-1 a_A
+        beta = torch.cholesky_solve(b[A].unsqueeze(1), L)         # M_A^-1 b_A
+        q_A = float((a[A].unsqueeze(1) * beta).sum())
+        prior_A = float(logit[A].sum())
+        ex_A = -0.5 * logdet_A + 0.5 * q_A + base + prior_A
+    else:
+        logdet_A, q_A, prior_A = 0.0, 0.0, 0.0
+
+    # The current set first, exactly as add_loop's leading abf call. abf
+    # returns without storing for an empty set, so neither do we.
+    key_A = tuple(K)
+    if k and key_A not in memo:
+        memo[key_A] = min(math.exp(min(ex_A, cap)), 10 ** 15)
+
+    in_A = set(K)
+    new = [j for j in cand if j not in in_A]
+    if not new:
+        return
+    J = torch.tensor(new, device=dev)
+    if k:
+        U = w * ld[A][:, J].to(f64)                                # (k, n)
+        G = torch.cholesky_solve(U, L)                             # M_A^-1 U
+        s = c[J] - (U * G).sum(0)
+        r_a = a[J] - (U * alpha).sum(0)
+        r_b = b[J] - (U * beta).sum(0)
+    else:
+        s, r_a, r_b = c[J], a[J], b[J]
+    ex = (-0.5 * (logdet_A + torch.log(s)) + 0.5 * (q_A + r_a * r_b / s)
+          + base + prior_A + logit[J])
+    vals = torch.clamp(torch.exp(torch.clamp(ex, max=cap)), max=10 ** 15).tolist()
+
+    # Keys in add_loop's order; a key already present (from training or an
+    # earlier sweep) keeps its value, as abf's memo check guarantees.
+    for j, v in zip(new, vals):
+        key = tuple(sorted(K + [j]))
+        if key not in memo:
+            memo[key] = v
+
+
+def add_loop(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, st_Set, search_set):
+        """The original one-abf-call-per-candidate `add`. Reference for `add`;
+        tests/test_credible_add.py checks the two agree."""
+
+        abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, st_Set)
 
         K = list(st_Set)
         for i in search_set:
@@ -262,12 +352,12 @@ def add(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, S, st_Set, search_set):
                 kk.append(i)
             kk = sorted(kk)
 
-            abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, kk, S)
+            abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, kk)
         return
 
-def change(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, S, st_Set,search_set):
+def change(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, st_Set,search_set):
 
-        abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, st_Set, S)
+        abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, st_Set)
 
         K = list(st_Set)
 
@@ -284,7 +374,7 @@ def change(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, S, st_Set,search_set):
                     kk.pop(rem_id)
                 kk = sorted(kk)
 
-                abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, kk, S)
+                abf(z, ld, memo, mean_memo, n_sub, sigma_sq, p0, kk)
         return
 
 def calculate_pip(memo,bp):
@@ -329,17 +419,17 @@ def main(options):
     # eigendecomposition and a second m_r x m_r inverse per region - all O(m^3)
     # or worse, and all duplicates. Identical values, so nothing changes
     # numerically; it is the same objects.
+    # `S_t` (LD^-1 z) used to be handed over too; nothing needs it any more
+    # (see joint_trainer._woodbury_pieces), so it is ignored if a caller
+    # still passes it.
     if options.get('Z_t') is not None:
-        Z, LD, S = options['Z_t'], options['LD_t'], options['S_t']
+        Z, LD = options['Z_t'], options['LD_t']
     else:
         Z  = gpu_t(pd.read_table(options['z'],  sep=' ', header=None).to_numpy()[:,1].astype(float))
         # .npy as well as whitespace text; see read_ld in joint_trainer.py for why
         LD = gpu_t(np.load(options['LD']) if str(options['LD']).endswith('.npy')
                    else pd.read_table(options['LD'], sep=' ', header=None).to_numpy())
         LD = regularize_ld(LD)
-        # solve(A, b) rather than inverse(A) @ b: same result, ~3x fewer flops
-        # and better conditioned.
-        S = torch.linalg.solve(LD, Z.unsqueeze(1))
     bp = len(Z)
     # The learned per-variant prior, when the caller holds it. The joint
     # trainer evaluates its shared prior head to get p_0, scores every
@@ -399,14 +489,14 @@ def main(options):
     prior_n_causal   = min(bp,options['n_causal'] )
     n_sub = options['n_sub']
     allow_dup = options['allow_duplicates']
-    start_set = cond_stepwise_causal(m, mean_memo, pip, prior_n_causal, threshold_causal, Z, LD, n_sub, sigma_sq, p0, S, bp, allow_dup)
+    start_set = cond_stepwise_causal(m, mean_memo, pip, prior_n_causal, threshold_causal, Z, LD, n_sub, sigma_sq, p0, bp, allow_dup)
 
     ################################################################################################################################################
 
     for ij, ji in enumerate(start_set):
         ss = start_set[:]
         ss.pop(ij)
-        add(m, mean_memo, Z, LD, n_sub, sigma_sq, p0, S,ss, range(bp))
+        add(m, mean_memo, Z, LD, n_sub, sigma_sq, p0, ss, range(bp))
 
     # --- complete the sum HERE, where it still reaches pip.csv --------------
     # joint_trainer runs completion before saving `res`, but the sweep above
@@ -424,7 +514,7 @@ def main(options):
     _ctol = float(options.get('posterior_completion', 0) or 0)
     if _ctol > 0:
         from scripts.joint_trainer import complete_posterior   # lazy: cycle
-        complete_posterior(m, mean_memo, S, Z, LD, n_sub, sigma_sq, p0, bp,
+        complete_posterior(m, mean_memo, Z, LD, n_sub, sigma_sq, p0, bp,
                            n_seed=int(options.get('completion_seeds', 8)),
                            width=int(options.get('completion_width', 32)),
                            max_rounds=int(options.get('completion_rounds', 4)),
@@ -474,7 +564,7 @@ def main(options):
                 for _w in _widths:
                     probe = dict(m)
                     _t0 = _time.time()
-                    hist = complete_posterior(probe, mean_memo, S, Z, LD,
+                    hist = complete_posterior(probe, mean_memo, Z, LD,
                                               n_sub, sigma_sq, p0, bp,
                                               n_seed=_seeds, width=_w,
                                               max_rounds=_rounds, tol=1e-4)

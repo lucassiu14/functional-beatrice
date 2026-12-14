@@ -7,7 +7,7 @@ import shutil
 import os
 from scripts.convert_to_gpu import gpu
 from scripts.convert_to_gpu_and_tensor import gpu_t
-from scripts.convert_to_gpu_scalar import gpu_ts
+from scripts.convert_to_gpu_scalar import gpu_ts, gpu_const
 from scripts.convert_to_cpu import cpu
 # One definition, imported by both this module and generate_credible_sets:
 # two copies is how the memo-normalisation fix came to land in only one.
@@ -16,6 +16,7 @@ from scripts.device import rand_like_hostrng
 import matplotlib.pyplot as plt
 import pickle
 import torch.nn.functional as F
+from torch.func import functional_call
 from torch.autograd import Variable
 from tqdm.auto import tqdm
 import scripts.generate_credible_sets as gen_cred
@@ -77,6 +78,109 @@ def reformat_memo(memo, p0):
         memo[key] = float(np.exp(min(np.log(10**15), val - m0)))
     return m0
 
+class _RegionRecompute(torch.autograd.Function):
+    """y = net._chain(X), saving only X: the backward reruns the chain with a
+    graph and takes the parameters' gradients from it. Same kernels on the
+    same inputs, so bit-identical to the plain chain, but a region's
+    activations live only inside its own backward. No gradient flows to X."""
+
+    @staticmethod
+    def forward(ctx, X, net, *params):
+        ctx.net, ctx.params = net, params
+        ctx.save_for_backward(X)
+        with torch.no_grad():
+            return net._chain(X)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_out):
+        (X,) = ctx.saved_tensors
+        params = ctx.params
+        live = [i for i, p in enumerate(params) if p.requires_grad]
+        grads = [None] * len(params)
+        with torch.enable_grad():
+            y = ctx.net._chain(X)
+            g = torch.autograd.grad(y, [params[i] for i in live], grad_out,
+                                    allow_unused=True)
+        for i, gi in zip(live, g):
+            grads[i] = gi
+        return (None, None, *grads)
+
+
+# Replay _RegionRecompute from CUDA graphs (_RegionGraphs); False disables.
+REGION_GRAPHS = True
+
+
+class _RegionGraphs:
+    """One region's chain captured as two CUDA graphs: the forward, and the
+    recompute-and-backward for a gradient held in `gout`. Replays read the
+    live parameters (updated in place by the optimiser), so they match
+    _RegionRecompute bit for bit without its launch cost. All regions share
+    one memory pool; they replay one at a time."""
+
+    _pools = {}
+
+    def __init__(self, net, X, params):
+        dev = X.device
+        pool = _RegionGraphs._pools.get(dev)
+        if pool is None:
+            pool = _RegionGraphs._pools[dev] = torch.cuda.graph_pool_handle()
+        # Capture through detached aliases (same storage) so the capture never
+        # touches the parameters' own autograd nodes.
+        alias = {m: {n: p.detach().requires_grad_(p.requires_grad)
+                     for n, p in m.named_parameters()}
+                 for m in net._chain_modules()}
+
+        def chain(x):
+            return net._chain(x, call=lambda m, h: functional_call(
+                m, alias[m], (h,)))
+        live = [a for m in net._chain_modules() for a in alias[m].values()
+                if a.requires_grad]
+        self.gout = torch.zeros((X.shape[0], 2), device=dev, dtype=X.dtype)
+        side = torch.cuda.Stream(device=dev)
+        side.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(side):            # warm up off the main stream
+            with torch.no_grad():
+                chain(X)
+            torch.autograd.grad(chain(X), live, self.gout, allow_unused=True)
+        torch.cuda.current_stream(dev).wait_stream(side)
+        self.fwd = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(self.fwd, pool=pool):
+            self.out = chain(X)
+        self.bwd = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.bwd, pool=pool):
+            self.grads = torch.autograd.grad(chain(X), live, self.gout,
+                                             allow_unused=True)
+        self.live = [i for i, p in enumerate(params) if p.requires_grad]
+        self.key = self._key(X, params)
+
+    @staticmethod
+    def _key(X, params):
+        return (X.data_ptr(), tuple(X.shape),
+                tuple((p.data_ptr(), p.requires_grad) for p in params))
+
+
+class _RegionGraphRecompute(torch.autograd.Function):
+    """_RegionRecompute replayed from the region's _RegionGraphs."""
+
+    @staticmethod
+    def forward(ctx, X, g, *params):
+        ctx.g, ctx.n = g, len(params)
+        g.fwd.replay()
+        return g.out.clone()
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_out):
+        g = ctx.g
+        g.gout.copy_(grad_out)
+        g.bwd.replay()
+        grads = [None] * ctx.n
+        for i, gi in zip(g.live, g.grads):
+            grads[i] = None if gi is None else gi.clone()
+        return (None, None, *grads)
+
+
 class network(nn.Module):
     def __init__(self,K,f_dim,n_l,A,x):
         """Initialization of the neural network.
@@ -126,20 +230,73 @@ class network(nn.Module):
         return F.softmax(u,dim=1)
 
 
-    def forward(self, T, samples):
+    def _chain(self, X, call=None):
+        """The region MLP, (variants, 1) -> (variants, 2) logits; call(m, x)
+        replaces m(x) when given."""
+        c = call or (lambda m, h: m(h))
+        return c(self.conc, c(self.A3, c(self.N3, c(self.A2, c(self.N2, c(self.A1, c(self.N1, c(self.L1, X).T).T).T).T).T).T))
+
+    def _chain_modules(self):
+        return (self.L1, self.N1, self.A1, self.N2, self.A2, self.N3,
+                self.A3, self.conc)
+
+    def _chain_params(self):
+        return [p for m in self._chain_modules() for p in m.parameters()]
+
+    def _graphs(self, X, params):
+        """This region's _RegionGraphs, (re)captured when X or a parameter
+        moved; None where capture is unavailable or fails."""
+        g = getattr(self, '_region_graphs', None)
+        if g is False:
+            return None
+        if g is not None and g.key == _RegionGraphs._key(X, params):
+            return g
+        self._region_graphs = None
+        try:
+            if not REGION_GRAPHS:
+                raise RuntimeError('region graphs disabled')
+            g = _RegionGraphs(self, X, params)
+        except Exception:
+            self._region_graphs = False
+            return None
+        self._region_graphs = g
+        return g
+
+    def release_graphs(self):
+        self._region_graphs = None
+
+    def forward(self, T, samples, lean=False):
         """ The inference module which generates the parameters of the binary
         concrete distribution and generate samples of binary concrete vectors.
+
+        lean=True (joint trainer): draw only the `samples` vectors and return
+        None for the two single draws, skipping their host uniforms and the
+        host copy/NaN check. Same distribution, but the host RNG stream
+        advances less, so later draws differ from the default path's.
         """
 
-        eps = gpu_ts(10**-7)
+        eps = gpu_const(10**-7)
         X   = self.x.unsqueeze(1)
-        out = self.conc(self.A3(self.N3(self.A2(self.N2(self.A1(self.N1(self.L1(X).T).T).T).T).T).T)  )
-
+        if lean and torch.is_grad_enabled() and X.is_cuda:
+            # Recompute activations in the region's own backward (no RNG in
+            # the chain, so this is exact).
+            params = self._chain_params()
+            g = self._graphs(X, params)
+            if g is not None:
+                out = _RegionGraphRecompute.apply(X, g, *params)
+            else:
+                out = _RegionRecompute.apply(X, self, *params)
+        else:
+            out = self._chain(X)
         imp     = gpu(torch.exp(out))
         imp_o   = imp[:,1]/torch.sum(imp,dim=1)
+        if lean:
+            eps = gpu_const(10**-6)
+            z_N = self.gumbel(torch.log(imp.repeat(samples, 1)+eps), T)
+            return z_N[:,1].reshape(samples,len(imp_o)), None, None, imp_o
         self.imp = cpu(imp_o.detach()).data.numpy()
 
-        eps = gpu_ts(10**-6)
+        eps = gpu_const(10**-6)
         if self.training:
                  z_N     = self.gumbel(torch.log(imp.repeat(samples, 1)+eps), T)
                  z_N1    = self.gumbel(torch.log(imp.repeat(1, 1)+eps), T)
@@ -200,6 +357,64 @@ class priornetwork(nn.Module):
             bin_concrete = bin_concrete1 = bin_concrete2 = None
 
         return bin_concrete, bin_concrete1, bin_concrete2, imp_o
+
+
+class _RowChunkedHead(torch.autograd.Function):
+    """y = fn(X) for a row-wise fn, one chunk of rows at a time, each chunk
+    first moved to `device` (a no-op when X is already there, an upload when
+    X is in host memory). Nothing but X is kept: the backward recomputes fn
+    chunk by chunk and sums the parameters' gradients over chunks (another
+    summation order). No gradient flows to X."""
+
+    @staticmethod
+    def forward(ctx, X, chunk, fn, device, *params):
+        ctx.X, ctx.chunk, ctx.fn, ctx.device, ctx.params = (X, chunk, fn,
+                                                             device, params)
+        return _chunked_apply(X, chunk, fn, device)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_out):
+        X, fn, chunk, device, params = (ctx.X, ctx.fn, ctx.chunk, ctx.device,
+                                        ctx.params)
+        grads = [None] * len(params)
+        live = [i for i, p in enumerate(params) if p.requires_grad]
+        with torch.enable_grad():
+            for lo in range(0, X.shape[0], chunk):
+                y = fn(_upload(X, lo, lo + chunk, device))
+                g = torch.autograd.grad(y, [params[i] for i in live],
+                                        grad_out[lo:lo + chunk],
+                                        allow_unused=True)
+                for i, gi in zip(live, g):
+                    if gi is None:
+                        continue
+                    grads[i] = gi if grads[i] is None else grads[i].add_(gi)
+                del y, g
+        return (None, None, None, None) + tuple(grads)
+
+
+def _upload(X, lo, hi, device):
+    """Rows lo:hi of X on `device` (asynchronous from pinned memory)."""
+    return X[lo:hi].to(device, non_blocking=True)
+
+
+def _chunked_apply(X, chunk, fn, device):
+    """fn over row chunks of X, each moved to `device` in turn."""
+    n = X.shape[0]
+    out = None
+    for lo in range(0, n, chunk):
+        y = fn(_upload(X, lo, lo + chunk, device))
+        if out is None:
+            out = y.new_empty((n,) + tuple(y.shape[1:]))
+        out[lo:lo + chunk] = y
+    if out is None:
+        out = fn(X[:0].to(device))
+    return out
+
+
+# Rows per uploaded chunk for a host X given no row_chunk.
+HOST_CHUNK_ROWS = 65536
+
 
 
 class LassoNetPrior(nn.Module):
@@ -324,51 +539,96 @@ class LassoNetPrior(nn.Module):
             theta = self.get_skip_weights()  # (m, 1)
             W1 = self.get_first_layer_weights()  # (hidden_dims[0], m)
 
-            # For each feature j
-            for j in range(self.m):
-                theta_j_norm = torch.norm(theta[j], p=2)  # L2 norm of θ_j
-                W1_j = W1[:, j]  # Column j of W^(1)
-                W1_j_norm = torch.norm(W1_j, p=2)
+            # All features at once, no host sync. Each layout sums a column in
+            # the order torch.norm(W1[:, j]) does on that device (CUDA: widths
+            # up to 64), so this matches the per-feature loop bit for bit.
+            theta_norm = torch.linalg.vector_norm(theta, dim=1)  # ||θ_j||_2
+            if W1.is_cuda:
+                W1_norm = torch.linalg.vector_norm(W1.t().contiguous(), dim=1)
+            else:
+                W1_norm = torch.linalg.vector_norm(W1, dim=0)    # ||W^(1)_j||_2
 
-                # Hierarchy constraint: ||W^(1)_j||_2 ≤ M * ||θ_j||_2
-                max_allowed = self.M * theta_j_norm
+            # Hierarchy constraint: ||W^(1)_j||_2 ≤ M * ||θ_j||_2
+            max_allowed = self.M * theta_norm
 
-                if W1_j_norm > max_allowed and W1_j_norm > 0:
-                    # Scale down W^(1)_j to satisfy constraint
-                    scale = max_allowed / W1_j_norm
-                    self.first_hidden.weight[:, j] = W1_j * scale
+            # Scale down the violating columns; the others are multiplied by 1
+            shrink = (W1_norm > max_allowed) & (W1_norm > 0)
+            scale = torch.where(shrink, max_allowed / W1_norm,
+                                torch.ones_like(W1_norm))
+            W1.mul_(scale)
 
     def gumbel(self, alpha, t):
         """Generate Binary Concrete Vectors."""
         u = (-torch.log(-torch.log(rand_like_hostrng(alpha) + 1e-10) + 1e-10) + alpha) / t
         return F.softmax(u, dim=1)
 
-    def forward(self, X, T, samples, p0_only=False):
+    def _hidden(self, X):
+        """The hidden path, X -> (bp, 1)."""
+        return self.hidden_layers(self.relu(self.first_hidden(X)))
+
+    def _hidden_params(self):
+        return (list(self.first_hidden.parameters())
+                + list(self.hidden_layers.parameters()))
+
+    def _logit(self, X):
+        """The identified logit, skip path plus hidden path, X -> (bp, 1)."""
+        return self.skip(X) + self._hidden(X)
+
+    def forward(self, X, T, samples, p0_only=False, row_chunk=0):
         """
         Forward pass through LassoNet.
 
         Args:
-            X: (bp, m) annotation matrix
+            X: (bp, m) annotation matrix. If it is on another device than the
+                head (pinned host memory under a CUDA head), it is uploaded
+                row_chunk (or HOST_CHUNK_ROWS) rows at a time, in the forward
+                and again in the backward.
             T: temperature for Gumbel-Softmax
             samples: number of MC samples
+            row_chunk: if 0 < row_chunk < bp under autograd, run the hidden
+                path in chunks of this many rows, recomputed in the backward,
+                so its (bp, width) activations are never all alive. p_0 is
+                unchanged; weight gradients are summed in another order.
 
         Returns:
             bin_concrete, bin_concrete1, bin_concrete2, imp_o
         """
         eps = 1e-7
 
+        dev = self.skip.weight.device
+        if X.device != dev:
+            # Host X: skip and hidden paths both run per uploaded chunk.
+            chunk = int(row_chunk) if row_chunk and row_chunk > 0 else HOST_CHUNK_ROWS
+            if torch.is_grad_enabled():
+                params = [self.skip.weight] + self._hidden_params()
+                out = _RowChunkedHead.apply(X, chunk, self._logit, dev,
+                                            *params)  # (bp, 1)
+            else:
+                out = _chunked_apply(X, chunk, self._logit, dev)
+            return self._finish(out, T, samples, p0_only, eps)
+
         # Skip connection path
         skip_out = self.skip(X)  # (bp, 1)
 
         # Hidden layer path
-        h = self.relu(self.first_hidden(X))  # (bp, hidden_dims[0])
-        hidden_out = self.hidden_layers(h)  # (bp, 1)
+        if (row_chunk and 0 < row_chunk < X.shape[0]
+                and torch.is_grad_enabled() and not X.requires_grad):
+            hidden_out = _RowChunkedHead.apply(
+                X, int(row_chunk), self._hidden, dev,
+                *self._hidden_params())  # (bp, 1)
+        else:
+            h = self.relu(self.first_hidden(X))  # (bp, hidden_dims[0])
+            hidden_out = self.hidden_layers(h)  # (bp, 1)
 
         # Combine skip and hidden paths into the one identified logit, then pin
         # a zero first logit beside it. The (bp, 2) shape leaves every downstream
         # consumer - imp_o, the Gumbel draws - unchanged, and the softmax below
         # is sigmoid(logit) up to its 1e-7 stabiliser.
         out = skip_out + hidden_out  # (bp, 1)
+        return self._finish(out, T, samples, p0_only, eps)
+
+    def _finish(self, out, T, samples, p0_only, eps):
+        """p_0 and the draws from the (bp, 1) identified logit `out`."""
         # Stash the identified logit for anchor_prior_mass. p_0 = sigmoid(logit)
         # pins only the prior's SHAPE; its total is unidentified, and when the
         # joint trainer anchors sum(p_0) it must renormalise in LOG space.
