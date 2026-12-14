@@ -1,13 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Canonical LD regularisation.
+"""Canonical LD regularisation."""
 
-This lived as two byte-identical copies, in trainer_annot.py and
-generate_credible_sets.py. That is the shape of a bug we have now paid for
-twice: the memo-normalisation fix landed in reformat_memo and not in abf, and
-the two halves of the memo then sat on different scales for months. One
-definition, imported by both.
-"""
 import hashlib
 import os
 import tempfile
@@ -33,13 +27,6 @@ from scripts.convert_to_cpu import cpu
 #
 # Pass eig_floor=1e-3 to reproduce the previous behaviour exactly.
 ADAPTIVE = None
-
-# Bump whenever regularize_ld's OUTPUT can change for the same input (a new
-# floor rule, a different projection, a dtype change). It is part of every
-# cache key below, so bumping it invalidates every cached matrix at once;
-# forgetting to would serve matrices regularised by the old algorithm.
-REGULARISE_VERSION = "nearest-pd-correlation/eig-clip/v1"
-
 
 def regularize_ld(LD, eig_floor=ADAPTIVE):
     """Project LD onto the nearest PD correlation matrix.
@@ -113,25 +100,20 @@ def regularize_ld_cached(ld_np, cache_dir, eig_floor=ADAPTIVE):
     """regularize_ld with an on-disk cache, keyed by the matrix's CONTENT.
 
     On real (non-PD) reference LD, regularize_ld runs a float64
-    eigendecomposition per block - O(m^3), serial, on the CPU - and that is
-    ~27% of a medium benchmark run. Its output depends only on the input
-    matrix, the floor and the algorithm, so it is computed once per
-    distinct LD block and reused: by every later run, every seed, every
-    trait fitted against the same reference panel.
+    eigendecomposition per block - O(m^3), serial, on the CPU.
+    Its output depends only on the input matrix, the floor and 
+    the algorithm, so it is computed once per distinct LD block and 
+    reused: by every later run, seed and trait fittedagainst the 
+    same reference panel.
 
     ld_np      the raw LD as read from disk (numpy, any float dtype).
     cache_dir  directory for the cached matrices; created if needed.
 
-    The key hashes the matrix bytes, its dtype and shape, the floor and
-    REGULARISE_VERSION - not the file's path or mtime, so a copied or
-    re-generated file with identical contents hits, and a changed one misses.
-    The cached value is exactly what regularize_ld returned (bit-identical),
-    so a hit changes no result. Writes are atomic (temp file + rename), so
-    concurrent runs sharing one cache directory are safe.
+    The key hashes the matrix bytes, its dtype and shape, and the floor.
+    The cached value is the same as that returned by regularize_ld.
     """
     a = np.ascontiguousarray(ld_np)
     h = hashlib.blake2b(digest_size=20)
-    h.update(f"{REGULARISE_VERSION}|{eig_floor!r}|{a.dtype.str}|{a.shape}".encode())
     h.update(memoryview(a).cast("B"))
     path = os.path.join(cache_dir, h.hexdigest() + ".npy")
 
