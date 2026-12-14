@@ -870,8 +870,8 @@ def rss_rescale_z(Z, n, mode='null'):
 # cache each region keeps an open file on its cached matrix and every step
 # reads just the rows a draw needs (through the OS page cache), gathers the
 # block on the host and uploads every region's blocks in one copy.
-# Post-processing reads rows the same way (PostLD). The values are the same
-# float32 entries, so every result is bit-identical.
+# Post-processing uploads one region's full LD at a time. The values are the
+# same float32 entries, so every result is bit-identical.
 # ---------------------------------------------------------------------------
 def _ld_cache_path(ld_np, cache_dir):
     """The file regularize_ld_cached keeps this matrix's regularised form in
@@ -948,147 +948,12 @@ class HostLD:
         out[:k, :k] = rows[:, idx - lo]
         return out
 
-    def row(self, i):
-        """LD[i, :] as a new float32 array (p,)."""
-        out = np.empty(self.p, dtype=np.float32)
-        self._pread(self.offset + 4 * self.p * int(i), memoryview(out).cast('B'))
-        return out
-
-    def diagonal(self):
-        """LD[i, i] for every i, read entry by entry."""
-        out = np.empty(self.p, dtype=np.float32)
-        mv = memoryview(out).cast('B')
-        step = 4 * (self.p + 1)
-        for i in range(self.p):
-            self._pread(self.offset + step * i, mv[4 * i:4 * i + 4])
-        return out
-
     def load(self):
         """The full matrix on the device, as regularize_ld_cached returns it."""
         return gpu(torch.from_numpy(np.load(self.path)))
 
     def close(self):
         self._f.close()
-
-
-def _as_index(idx, p):
-    """An integer index (scalar, sequence, numpy or torch) as a 1-D int64
-    numpy array, and whether it was a scalar."""
-    if torch.is_tensor(idx):
-        idx = idx.detach().cpu().numpy()
-    a = np.asarray(idx)
-    if a.dtype == np.bool_ or not (a.size == 0 or np.issubdtype(a.dtype, np.integer)):
-        raise TypeError(f"PostLD supports integer indices only, got {a.dtype}")
-    scalar = a.ndim == 0
-    a = a.reshape(-1).astype(np.int64)
-    a = np.where(a < 0, a + p, a)
-    if a.size and (a.min() < 0 or a.max() >= p):
-        raise IndexError(f"index out of range for LD of size {p}")
-    return a, scalar
-
-
-class PostLD:
-    """A region's regularised LD for post-processing, served from its HostLD
-    instead of uploaded whole. Supports the reads the credible-set code and
-    complete_posterior make: ld[A][:, B], ld[rows, col], ld[:, cols] and
-    ld.diagonal(). Rows read are cached on the host; only the result goes to
-    the device."""
-
-    def __init__(self, host):
-        self.host = host
-        self.p = host.p
-        self.shape = (host.p, host.p)
-        self.dtype = torch.float32
-        self.device = gpu(torch.empty(0)).device
-        self._rows = {}
-        self._diag = None
-
-    def __len__(self):
-        return self.p
-
-    def _host_rows(self, idx):
-        out = np.empty((len(idx), self.p), dtype=np.float32)
-        for a, i in enumerate(idx):
-            i = int(i)
-            r = self._rows.get(i)
-            if r is None:
-                r = self._rows[i] = self.host.row(i)
-            out[a] = r
-        return out
-
-    def _cols(self, key):
-        if isinstance(key, slice):
-            return np.arange(self.p, dtype=np.int64)[key], False
-        return _as_index(key, self.p)
-
-    def _block(self, rows, rscalar, cols, cscalar):
-        blk = self._host_rows(rows)[:, cols]
-        if rscalar:
-            blk = blk[0]
-            if cscalar:
-                blk = blk[0]
-        elif cscalar:
-            blk = blk[:, 0]
-        return gpu(torch.from_numpy(np.ascontiguousarray(blk)))
-
-    def __getitem__(self, key):
-        if isinstance(key, tuple):
-            if len(key) != 2:
-                raise IndexError("PostLD takes at most two indices")
-            rk, ck = key
-            cols, cscalar = self._cols(ck)
-            if isinstance(rk, slice):
-                rows = np.arange(self.p, dtype=np.int64)[rk]
-                if len(rows) == self.p and len(cols) < self.p:
-                    # ld[:, cols], row by row (the matrix need not be
-                    # bit-symmetric); these rows are not cached.
-                    blk = np.empty((self.p, len(cols)), dtype=np.float32)
-                    for i in range(self.p):
-                        r = self._rows.get(i)
-                        blk[i] = (r if r is not None else self.host.row(i))[cols]
-                    if cscalar:
-                        blk = blk[:, 0]
-                    return gpu(torch.from_numpy(np.ascontiguousarray(blk)))
-                return self._block(rows, False, cols, cscalar)
-            rows, rscalar = _as_index(rk, self.p)
-            return self._block(rows, rscalar, cols, cscalar)
-        if isinstance(key, slice):
-            return _PostRows(self, np.arange(self.p, dtype=np.int64)[key], False)
-        rows, rscalar = _as_index(key, self.p)
-        return _PostRows(self, rows, rscalar)
-
-    def diagonal(self):
-        if self._diag is None:
-            self._diag = self.host.diagonal()
-        return gpu(torch.from_numpy(self._diag.copy()))
-
-    def close(self):
-        self._rows.clear()
-        self.host.close()
-
-
-class _PostRows:
-    """PostLD[rows] awaiting its column index: [:, cols] gathers the k x n
-    block; anything else materialises the k x p rows on the device."""
-
-    def __init__(self, ld, rows, scalar):
-        self.ld, self.rows, self.scalar = ld, rows, scalar
-
-    def _dense(self):
-        return self.ld._block(self.rows, self.scalar,
-                              np.arange(self.ld.p, dtype=np.int64), False)
-
-    def __getitem__(self, key):
-        if self.scalar:
-            return self._dense()[key]
-        if isinstance(key, tuple) and len(key) == 2 \
-                and isinstance(key[0], slice) and key[0] == slice(None):
-            cols, cscalar = self.ld._cols(key[1])
-            return self.ld._block(self.rows, False, cols, cscalar)
-        return self._dense()[key]
-
-    def __getattr__(self, name):
-        return getattr(self._dense(), name)
 
 
 def _load_region(z_path, ld_path, annot_path, ld_cache='', ld_on_host=False,
@@ -1368,7 +1233,7 @@ def run_joint(options):
         r['model'].release_graphs()
     prior_head.eval()
     for r in reg:
-        LD = PostLD(r['LD']) if ld_on_host else r['LD']
+        LD = r['LD'].load() if ld_on_host else r['LD']
         with torch.no_grad():
             _, _, _, p_0 = prior_head(r['v'], temp, 1)
             # This call is already per region, so last_logit needs no slicing.
@@ -1459,7 +1324,7 @@ def run_joint(options):
         }
         gen_cred.main(gen_opts)
         if ld_on_host:
-            LD.close()
+            r['LD'].close()
         del gen_opts, LD
 
     # --- save the shared prior head (for inspection / reuse) ----------------

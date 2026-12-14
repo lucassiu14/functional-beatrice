@@ -209,16 +209,3 @@ python examples/check_results.py examples/results_medium examples/data_medium
 script has always produced. Any preset setting can be overridden, e.g.
 `--preset large --n_regions 30` or `--preset medium --ld ar1`; `meta.json` in
 the output directory records what was used.
-
-**Reference-panel LD** is the sample correlation of a simulated panel of
-`--n_ref` (default 1,000) individuals, drawn from a haplotype-copying model so
-that near-perfect tag pairs occur, as they do in real LD. With fewer panel
-individuals than variants it is rank-deficient, so `regularize_ld` cannot take
-its Cholesky fast path and runs the eigendecomposition it needs on real
-reference LD. That eigendecomposition is a large share of startup time at
-scale. AR(1) LD is positive definite and skips it. z-scores are simulated from
-the panel LD itself, so there is no LD mismatch to confound the timings.
-
-The current joint trainer holds every region's dense LD in memory at once:
-about 0.6 GB for `medium` and about 7.5 GB for `large` (float32). Size custom runs with
-that in mind.

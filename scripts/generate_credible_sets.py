@@ -171,7 +171,8 @@ def find_credible_set(LD, M, start_set, bp, ths, prob_ths, allow_dup, options):
                         p_set.append(np.round(p[it], decimals=3))
                         prob += p[it]
 
-        LLD  = LD[cr_set][:, cr_set]       # == LD[:, cr_set][cr_set, :]
+        LLD  = LD[:,cr_set]
+        LLD = LLD[cr_set,:]
         LLD =np.abs(cpu(LLD).data.numpy())
 
         cred_set.append(cr_set)
@@ -291,8 +292,7 @@ def add(memo, mean_memo, z, ld, n_sub, sigma_sq, p0, st_Set, search_set):
     zz = z.reshape(-1).to(f64)
     a = w * zz                                       # z^T U, all variants
     b = zz                                           # V LD^-1 z, all variants
-    # ld.diagonal(): ld may be a joint_trainer.PostLD.
-    c = 1.0 + w * ld.diagonal().to(f64)
+    c = 1.0 + w * torch.diagonal(ld).to(f64)
 
     k = len(K)
     if k:
