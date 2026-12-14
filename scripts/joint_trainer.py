@@ -619,7 +619,7 @@ def _batched_log_likelihood(VUs, zUs, zAs, pad_to=None):
     return ll[:n_real] if n_pad > 0 else ll
 
 
-# Variants per region chunk under --region_chunk=0 (auto) on CUDA.
+# Variants per region chunk on CUDA (unless options['region_chunk'] is set).
 REGION_CHUNK_VARIANTS = 262144
 
 
@@ -648,7 +648,7 @@ def region_chunks(options, reg, device=None):
     return bounds
 
 
-# Rows per head chunk under --head_chunk=0 on CUDA (52 MB at width 200).
+# Rows per head chunk on CUDA (52 MB at width 200), unless options['head_chunk'] is set.
 HEAD_CHUNK_ROWS = 65536
 
 

@@ -57,18 +57,6 @@ flags.DEFINE_string('ld_cache', os.environ.get('FB_LD_CACHE', ''),
                     "O(m^3) eigendecomposition for any block already seen, with "
                     "bit-identical results. Expect one float32 matrix per distinct "
                     "block, the size of the .npy LD.")
-flags.DEFINE_integer('region_chunk', 0,
-                     "Regions per backward pass in the joint training loop "
-                     "(same gradients, less memory). 0 (default) = auto: on "
-                     "CUDA, chunks of at most 262,144 variants; one chunk on "
-                     "the CPU.",
-                     lower_bound=0)
-flags.DEFINE_integer('head_chunk', 0,
-                     "Variants per chunk of the LassoNet prior head in the "
-                     "joint training loop, recomputed in the backward (same "
-                     "p_0; gradients summed in another order). 0 (default) = "
-                     "auto: 65536 on CUDA, unchunked on the CPU.",
-                     lower_bound=0)
 flags.DEFINE_string('rss_z_rescale', 'null',
                     "Put z on a COMMON residual scale before the ABF sees it: "
                     "'lead' (reference = full-model residual, n-2+max(z^2); "
@@ -169,8 +157,6 @@ def main(argv):
         'allow_duplicates': FLAGS.allow_dup,
         'rss_z_rescale': FLAGS.rss_z_rescale,
         'ld_cache': FLAGS.ld_cache,
-        'region_chunk': FLAGS.region_chunk,
-        'head_chunk': FLAGS.head_chunk,
     }
     joint_trainer.run_joint(options)
 
