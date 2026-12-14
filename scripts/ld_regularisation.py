@@ -96,14 +96,23 @@ def regularize_ld(LD, eig_floor=ADAPTIVE):
     return gpu(torch.from_numpy(A.astype(_A.dtype)))
 
 
+def cache_path(ld_np, cache_dir, eig_floor=ADAPTIVE):
+    """Where regularize_ld_cached keeps this matrix's regularised form."""
+    a = np.ascontiguousarray(ld_np)
+    h = hashlib.blake2b(digest_size=20)
+    h.update(f"{eig_floor!r}|{a.dtype.str}|{a.shape}".encode())
+    h.update(memoryview(a).cast("B"))
+    return os.path.join(cache_dir, h.hexdigest() + ".npy")
+
+
 def regularize_ld_cached(ld_np, cache_dir, eig_floor=ADAPTIVE):
     """regularize_ld with an on-disk cache, keyed by the matrix's CONTENT.
 
     On real (non-PD) reference LD, regularize_ld runs a float64
     eigendecomposition per block - O(m^3), serial, on the CPU.
-    Its output depends only on the input matrix, the floor and 
-    the algorithm, so it is computed once per distinct LD block and 
-    reused: by every later run, seed and trait fittedagainst the 
+    Its output depends only on the input matrix, the floor and
+    the algorithm, so it is computed once per distinct LD block and
+    reused: by every later run, seed and trait fitted against the
     same reference panel.
 
     ld_np      the raw LD as read from disk (numpy, any float dtype).
@@ -113,9 +122,7 @@ def regularize_ld_cached(ld_np, cache_dir, eig_floor=ADAPTIVE):
     The cached value is the same as that returned by regularize_ld.
     """
     a = np.ascontiguousarray(ld_np)
-    h = hashlib.blake2b(digest_size=20)
-    h.update(memoryview(a).cast("B"))
-    path = os.path.join(cache_dir, h.hexdigest() + ".npy")
+    path = cache_path(a, cache_dir, eig_floor)
 
     if os.path.exists(path):
         try:

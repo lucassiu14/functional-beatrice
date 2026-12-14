@@ -34,7 +34,6 @@ The per-region ELBO maths (`_region_elbo`, `_abf`) is copied verbatim from
 single-region paths use identical likelihood, KL and regularisation terms and
 differ only in the optimisation.
 """
-import hashlib
 import math
 import os
 import numpy as np
@@ -873,16 +872,6 @@ def rss_rescale_z(Z, n, mode='null'):
 # Post-processing uploads one region's full LD at a time. The values are the
 # same float32 entries, so every result is bit-identical.
 # ---------------------------------------------------------------------------
-def _ld_cache_path(ld_np, cache_dir):
-    """The file regularize_ld_cached keeps this matrix's regularised form in
-    (its key with the default floor)."""
-    a = np.ascontiguousarray(ld_np)
-    h = hashlib.blake2b(digest_size=20)
-    h.update(f"{_ld_reg.REGULARISE_VERSION}|{_ld_reg.ADAPTIVE!r}|{a.dtype.str}|{a.shape}".encode())
-    h.update(memoryview(a).cast("B"))
-    return os.path.join(cache_dir, h.hexdigest() + ".npy")
-
-
 # os.preadv (POSIX) reads at an offset in one call; elsewhere seek + readinto.
 _PREADV = hasattr(os, 'preadv')
 
@@ -972,7 +961,7 @@ def _load_region(z_path, ld_path, annot_path, ld_cache='', ld_on_host=False,
     if torch.max(v) == torch.inf:
         v[torch.where(v == torch.inf)[0]] = 200
     if ld_cache and ld_on_host:
-        path = _ld_cache_path(ld_np, ld_cache)
+        path = _ld_reg.cache_path(ld_np, ld_cache)
         h = HostLD.open(path, ld_np.shape[0])
         if h is None:
             # Not cached yet: compute and write it; keep the device copy if
@@ -980,6 +969,8 @@ def _load_region(z_path, ld_path, annot_path, ld_cache='', ld_on_host=False,
             LD = regularize_ld_cached(ld_np, ld_cache)
             h = HostLD.open(path, ld_np.shape[0])
             if h is None:
+                print(f"\n WARNING: LD cache file {path} did not open; keeping "
+                      "this region's LD on the device")
                 return names, Z, LD, v
             del LD
         return names, Z, h, v
