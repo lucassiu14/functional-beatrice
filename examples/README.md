@@ -43,26 +43,10 @@ python beatrice_annot.py \
     --target examples/results_single/region1
 ```
 
-The prior is a LassoNet, so the L1 penalty can remove an annotation from the
-prior entirely rather than merely shrinking it. Here it keeps one column and
-zeroes the other nine:
-
-```
-Top 10 most important annotations:
- annotation_index  importance
-                1    0.002334
-                3    0.001174
-                8    0.001050
-                6    0.000950
-                9    0.000918
-                ...
-                0    0.000601
-```
-
-Column 1, one of the two that really matter, comes out on top — but column 0 is
-8th of 10, below five noise columns. **That is the limitation this method's
-joint model exists to address**: one region contains three causal variants,
-which is not enough evidence to identify a genome-wide quantity.
+In the CPU example the prior retains all ten columns. The two informative
+annotations rank first and eighth by skip weight. The single-locus model
+puts variants 74 and 72 first and second. The third causal variant is
+outside the first five.
 
 ## 3. All three loci, one shared prior
 
@@ -86,22 +70,28 @@ python examples/check_results.py examples/results_joint
 ```
   region1
     causal variants      [5, 72, 74]
-    their PIPs           5:0.003 (rank 212), 72:0.063 (rank 2), 74:0.519 (rank 1)
-    top-ranked variant   74 (PIP 0.519)  <- causal
-    credible sets        [[74, 72]]
+    their PIPs           5:0.000 (rank 50), 72:0.997 (rank 2), 74:1.000 (rank 1)
+    top-ranked variant   74 (PIP 1.000)  <- causal
+    credible sets        [[74], [72]]
+    sets containing a causal variant   2/2
     causal variants captured by a set  2/3
 
   region2
     causal variants      [30, 151, 210]
-    their PIPs           30:0.942 (rank 1), 151:0.132 (rank 2), 210:0.002 (rank 247)
-    top-ranked variant   30 (PIP 0.942)  <- causal
-    credible sets        [[30]]
+    their PIPs           30:1.000 (rank 1), 151:1.000 (rank 2), 210:0.000 (rank 179)
+    top-ranked variant   30 (PIP 1.000)  <- causal
+    credible sets        [[30], [151]]
+    sets containing a causal variant   2/2
+    causal variants captured by a set  2/3
 
   region3
     causal variants      [89, 251, 266]
-    their PIPs           89:0.026 (rank 8), 251:0.118 (rank 2), 266:0.944 (rank 1)
-    top-ranked variant   266 (PIP 0.944)  <- causal
-    credible sets        [[266, 251]]
+    their PIPs           89:0.108 (rank 3), 251:1.000 (rank 2), 266:1.000 (rank 1)
+    top-ranked variant   266 (PIP 1.000)  <- causal
+    credible sets        [[266], [251], [90, 85]]
+    sets containing a causal variant   2/3
+    causal variants captured by a set  2/3
+
 
   Annotation selection (the shared prior head)
     informative columns  [0, 1] of 0..9
@@ -111,17 +101,14 @@ python examples/check_results.py examples/results_joint
 
   Overall
     causal variants ranked first in their region   3/9
-    ranked in the top 5                            6/9
+    ranked in the top 5                            7/9
     median rank of a causal variant (of 300)       2
 ```
 
-Two things to take from this.
-
-**The fine-mapping works.** Each region's top-ranked variant is genuinely
-causal, and the median causal variant ranks 2nd of 300. Every credible set
-reported contains a causal variant, and none is spurious. The causals that are
-missed — variant 5 in region 1, 210 in region 2 — are the ones with weak
-marginal signal, which is the expected failure mode, not a bug.
+The top variant is causal in all three regions. Seven of nine causal
+variants rank in their region's first five. Six of the seven reported sets
+contain a causal variant. The set containing 90 and 85 misses variant 89.
+These are illustrative results on one simulated example.
 
 **The shared prior does better on the annotations.** Pooling three regions puts
 both informative columns in the top 3 of 10; the single-region run in step 2 had
@@ -147,7 +134,7 @@ python beatrice_joint.py --manifest examples/data/manifest.tsv \
 python examples/check_results.py examples/results_joint
 ```
 
-Sweeping it on this example, with everything else at its default:
+The historical sweep below predates the posterior correction.
 
 | `--lambda_l1` | informative columns 0 and 1 | zeroed |
 |---|---|---|
@@ -173,6 +160,7 @@ starts costing accuracy rather than buying interpretability.
 | File | Contents |
 |---|---|
 | `pip.csv` | `variant_index`, `pip`, `variant_names` — the posterior inclusion probability per variant |
+| `search_pip.csv` | conditional search diagnostic, excluded from the marginal ranking |
 | `credible_set.txt` | one credible set per line, as variant indices |
 | `conditional_credible_variants_probability.txt` | within-set selection probabilities, aligned with `credible_set.txt` |
 | `feature_importance.csv` | `annotation_index`, `importance` — the LassoNet skip-connection magnitude per annotation, so a zero means the prior does not use that annotation |

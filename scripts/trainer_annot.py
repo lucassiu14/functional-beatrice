@@ -51,31 +51,44 @@ def calculate_pip(M,bp):
     return np.squeeze(pip/tot)
 
 
-def reformat_memo(memo, p0):
-    """Exponentiate the log-Bayes-factors held in `memo`, in place.
+def add_singletons(memo, z, ld, n, sigma_sq):
+    """Include the entire one-effect support before choosing a lead.
 
-    The offset MUST be the maximum log-BF, not the mean (the log-sum-exp
-    trick). Subtracting the mean leaves every above-average configuration
-    positive, so anything above mean + log(1e15) = mean + 34.54 saturated the
-    clamp. On real loci the log-BFs span ~900 nats, so 27-53% of the memo hit
-    the cap and became the IDENTICAL value - and because the offset is the
-    mean, the saturated group is exactly the top half. calculate_pip then
-    normalises a set of equal weights, which makes the PIP a count of visited
-    configurations rather than a posterior: max PIP collapsed to ~1/n_configs
-    (0.02-0.05 at p~8,600) and no PIP ever reached gamma_key, so no credible
-    set was formed.
-
-    Subtracting the max puts every weight in (0, 1], cannot saturate, and is
-    algebraically identical because calculate_pip normalises by the total - any
-    constant offset cancels in the ratio. The clamp is kept as an unreachable
-    guard.
+    A thresholded joint draw may never visit a singleton. In that case
+    comparing only multi-effect draws with the empty model can lose even
+    an isolated signal. Use the rank-one Gaussian log BF in one vector pass.
     """
-    memo[tuple([])] = float(torch.sum(torch.log(1 - p0)).item())
-    m0 = max(float(np.asarray(val).squeeze()) for val in memo.values())
-    for key in memo:
-        val = float(np.asarray(memo[key]).squeeze())
-        memo[key] = float(np.exp(min(np.log(10**15), val - m0)))
-    return m0
+    with torch.no_grad():
+        scale = n * sigma_sq
+        denom = 1 + scale * torch.diagonal(ld)
+        scores = (scale * z.reshape(-1).square() / denom - torch.log(denom)) / 2
+        for i, value in enumerate(scores.cpu().tolist()):
+            memo[(i,)] = value
+
+
+def reformat_memo(memo, p0):
+    """Turn prior-free log Bayes factors into weights at the fitted prior.
+
+    The shared head changes while the sampler explores. A configuration
+    seen early must pay exactly the same prior as one visited at the end.
+    Return an absolute log offset for later additions by the sweep.
+    """
+    p = p0.detach().reshape(-1)
+    if not torch.all((p > 0) & (p < 1)):
+        raise ValueError("prior probabilities must be finite and inside (0, 1)")
+    # Keep the empty log weight on the same scale as generate_credible_sets.
+    empty = float(torch.log(1 - p).sum().item())
+    log_odds = (torch.log(p) - torch.log(1 - p)).cpu().double().numpy()
+    memo[()] = 0.0
+    for key, log_bf in memo.items():
+        memo[key] = float(log_bf) + empty + sum(log_odds[i] for i in key)
+    offset = max(memo.values())
+    for key, score in memo.items():
+        if not np.isfinite(score):
+            raise ValueError("non-finite configuration log weight")
+        memo[key] = float(np.exp(score - offset))
+    return offset
+
 
 class network(nn.Module):
     def __init__(self,K,f_dim,n_l,A,x):
@@ -443,10 +456,7 @@ class finemapper():
 
             sigma2         = torch.matmul(torch.matmul(z.T, sigma_inv),self.S)/2
 
-            prior = 1 - p0
-            prior[ind] = p0[ind]
-
-            res =  -torch.logdet(sigma)/2 + sigma2 + torch.sum(torch.log(prior))
+            res = -torch.logdet(sigma)/2 + sigma2
 
 
             memo[ind_m] = float(res.detach().cpu().numpy().squeeze())
@@ -581,10 +591,7 @@ class finemapper_lassonet():
             sigma = gpu(torch.eye(len(ind))) + torch.mm(V, U)
             sigma2 = torch.matmul(torch.matmul(z.T, sigma_inv), self.S) / 2
 
-            prior = 1 - p0
-            prior[ind] = p0[ind]
-
-            res = -torch.logdet(sigma) / 2 + sigma2 + torch.sum(torch.log(prior))
+            res = -torch.logdet(sigma) / 2 + sigma2
             memo[ind_m] = float(res.detach().cpu().numpy().squeeze())
 
             return res
@@ -731,10 +738,7 @@ class finemapper_annot():
 
             sigma2         = torch.matmul(torch.matmul(z.T, sigma_inv),self.S)/2
 
-            prior = 1 - p0
-            prior[ind] = p0[ind]
-
-            res =  -torch.logdet(sigma)/2 + sigma2 + torch.sum(torch.log(prior))
+            res = -torch.logdet(sigma)/2 + sigma2
 
 
             memo[ind_m] = float(res.detach().cpu().numpy().squeeze())
@@ -986,6 +990,7 @@ def main(options):
         if n==n_epochs:
             if options['annot_given']:
                 _, _, _, p_0 = prior_network(v, temp, 1)
+            add_singletons(memo, Z, LD, n_sub, sigma_sq)
             mean_memo = reformat_memo(memo, p_0)
             pip = calculate_pip(memo, bp)
             if options['annot_given']:
@@ -1108,7 +1113,7 @@ def main(options):
         print(feat_imp_df.head(10).to_string(index=False))
 
     if options['get_cred']:
-        gen_cred.main(options)
+        gen_cred.main(dict(options, p0_t=p_0.detach()))
     else:
         df = {'variant_index':list(range(bp)),'pip':pip, 'variant_names':names}
         df = pd.DataFrame(df)

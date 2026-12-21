@@ -181,7 +181,7 @@ def find_credible_set(LD, M, start_set, bp, ths, prob_ths, allow_dup, options):
 
 
 def abf( z, ld, memo, mean_memo, n_sub, sigma_sq, p0, ind, S):
-    '''
+    r'''
     Aproximate bayes factor calculation.
 
     Parameters
@@ -385,16 +385,19 @@ def main(options):
               "learned annotation prior is NOT in use.".format(bp))
 
     sigma_sq =  gpu_ts(options['sigma_sq'])
-    m  = load_object(os.path.join(options['target'],'res'))['memo']
-    mean_memo = load_object(os.path.join(options['target'],'res'))['mean_memo']
-    # Mass in the memo as the trainer left it, before the sweep below enlarges
-    # it. Needed to attribute how much of the completion work this file is
-    # already doing on its own.
+    saved = load_object(os.path.join(options['target'], 'res'))
+    m, mean_memo = saved['memo'], saved['mean_memo']
     _w_raw, _n_raw = float(sum(m.values())), len(m)
-
-
-    ###############################################################################################################################################
+    # The conditional search adds many alternatives containing its lead.
+    # Marginalizing that asymmetric support can manufacture high confidence
+    # for the lead. Export the fitted posterior before the search mutates m.
     pip = calculate_pip(m, bp)
+    df = pd.DataFrame({'variant_index': list(range(bp)), 'pip': pip,
+                       'variant_names': options['names']})
+    df.to_csv(os.path.join(options['target'], 'pip.csv'), index=False)
+    if options.get('skip_cred_sets', False):
+        return
+
     threshold_causal = options['key_thres']
     prior_n_causal   = min(bp,options['n_causal'] )
     n_sub = options['n_sub']
@@ -408,19 +411,8 @@ def main(options):
         ss.pop(ij)
         add(m, mean_memo, Z, LD, n_sub, sigma_sq, p0, S,ss, range(bp))
 
-    # --- complete the sum HERE, where it still reaches pip.csv --------------
-    # joint_trainer runs completion before saving `res`, but the sweep above
-    # then enlarges the memo further and `pip` is recomputed below, so anything
-    # the trainer found is only a starting point. Probe 4465 measured what a
-    # pass at THIS point adds to the swept memo: 0.42 of the final mass in one
-    # region (and 0.006 in another - it is highly region-dependent), at ~6s per
-    # region for width=512. Since everything downstream reads pip.csv
-    # (wrapper_fb_joint.R:72,:234) and never res['pip'], this is the only
-    # placement at which completing the sum changes a reported number.
-    #
-    # Note each pass stops by EXHAUSTING its neighbourhood (last_gain=0.0 in
-    # every row of 4465), not by reaching `tol`, so widening the window - not
-    # raising the round cap - is what recovers more.
+    # Optional extra search for conditional credible sets only. The joint
+    # trainer already applies the requested completion to the fitted memo.
     _ctol = float(options.get('posterior_completion', 0) or 0)
     if _ctol > 0:
         from scripts.joint_trainer import complete_posterior   # lazy: cycle
@@ -431,25 +423,7 @@ def main(options):
                            tol=_ctol)
 
     #########################################################################################################################################################
-    # PIPs are computed and written BEFORE the credible-set search, for two
-    # reasons. (1) find_credible_set can fail - at a large sparse_concrete it
-    # overflowed - and the PIPs are the expensive part to recompute, so losing
-    # them to a crash in machinery the caller may not even want is wrong.
-    # (2) It keeps pip.csv holding the same quantity whether or not sets are
-    # built. Set `options['skip_cred_sets']` to stop here.
-    # --- DIAGNOSTIC: how complete is the sum pip.csv is written from? -------
-    # Everything downstream reads THIS pip.csv, not res['pip']
-    # (wrapper_fb_joint.R:72,:234), and the sweep above - cond_stepwise_causal
-    # plus add - has already enlarged `m` using the same add/delete/change
-    # moves (:241-290) that joint_trainer.complete_posterior uses. So the
-    # quantity that bounds the REPORTED PIPs' error is the mass still missing
-    # HERE, not the mass the raw sampler memo was missing.
-    #
-    # Measured on a COPY: altering `m` would change the pip.csv this number is
-    # reported for. Written to the path in FB_COMPLETION_LOG because the
-    # wrapper captures python's stdout and discards it on success
-    # (wrapper_fb_joint.R:219-228) and then deletes the per-region target dir,
-    # so neither stdout nor a file in `target` survives.
+    # These optional diagnostics describe the expanded search support.
     _diag = os.environ.get('FB_COMPLETION_LOG', '')
     if _diag:
         try:
@@ -560,12 +534,10 @@ def main(options):
                          % (os.path.basename(options['target']),
                             type(ex).__name__, str(ex)[:200]))
 
-    df = pd.DataFrame({'variant_index': list(range(bp)), 'pip': pip,
-                       'variant_names': options['names']})
-    df.to_csv(os.path.join(options['target'], 'pip.csv'), index=False)
-    if options.get('skip_cred_sets', False):
-        return
-
+    # Preserve the old post-search quantity as an explicitly named diagnostic.
+    df['search_pip'] = pip
+    df.drop(columns='pip').to_csv(os.path.join(options['target'], 'search_pip.csv'),
+                                  index=False)
     ths = options['coverage_ths']
     prob_ths = options['selection_prob']
     cred_set, cred_prob = find_credible_set(LD, m, start_set, bp, ths, prob_ths, allow_dup, options)
@@ -603,7 +575,7 @@ def main(options):
         for j in i:
             c[j] = C[ii+1]
 
-    plt.scatter(range(bp), pip, c=c)
+    plt.scatter(range(bp), df["pip"], c=c)
     plt.xlabel('variants')
     plt.ylabel('PIP')
     plt.savefig(os.path.join(options['target'],'credible_set.pdf'))

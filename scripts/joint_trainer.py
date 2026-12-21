@@ -48,7 +48,7 @@ from scripts.convert_to_gpu_scalar import gpu_ts
 from scripts.convert_to_cpu import cpu
 from scripts.device import rand_like_hostrng, device_report
 from scripts.trainer_annot import (
-    network, LassoNetPrior, regularize_ld, calculate_pip, reformat_memo,
+    network, LassoNetPrior, regularize_ld, calculate_pip, reformat_memo, add_singletons,
     save_object,
 )
 import scripts.generate_credible_sets as gen_cred
@@ -154,9 +154,8 @@ def _abf(S, z, ld, memo, n_sub, sigma_sq, cc, p0, K_C, eps):
         # is (z^T U) inv (V S) with no z^T S.
         sigma2 = torch.mm(torch.mm(zU, inv), VS) / 2
         sigma = eyeK + VU
-        prior = 1 - p0
-        prior[ind] = p0[ind]
-        res = -torch.logdet(sigma) / 2 + sigma2 + torch.sum(torch.log(prior))
+        # Cache only the likelihood ratio. The optimizer is still moving p0.
+        res = -torch.logdet(sigma) / 2 + sigma2
         memo[ind_m] = float(res.detach().cpu().numpy().squeeze())
         return res
     return None
@@ -211,8 +210,8 @@ def _abf(S, z, ld, memo, n_sub, sigma_sq, cc, p0, K_C, eps):
 def _abf_at(S, z, ld, memo, n_sub, sigma_sq, p0, ind, mean_memo, _cap=10 ** 15):
     """ABF for an EXPLICIT configuration, on the post-`reformat_memo` scale.
 
-    Identical formula to `_abf`; differs only in taking `ind` directly rather
-    than deriving it from a Concrete draw, and in storing exp(res - mean_memo)
+    Apply the fitted prior to the same likelihood as `_abf`, taking `ind` rather
+    than deriving it from a Concrete draw, and store exp(res - mean_memo)
     instead of res - which is the scale the memo carries once `reformat_memo`
     has run, and the scale `generate_credible_sets.abf` writes, so the two
     interoperate on one memo.
@@ -758,6 +757,7 @@ def run_joint(options):
             # This call is already per region, so last_logit needs no slicing.
             p_0 = anchor_prior_mass(p_0, options.get('prior_mass', 0.0),
                                     logit=getattr(prior_head, 'last_logit', None))
+        add_singletons(r['memo'], r['Z'], r['LD'], r['N'], sigma_sq)
         mean_memo = reformat_memo(r['memo'], p_0)
         # Finish the partial sum BEFORE reading PIPs off it. `calculate_pip`
         # normalises over the visited configurations, which biases PIPs upward
@@ -831,9 +831,7 @@ def run_joint(options):
             # with. Without it generate_credible_sets falls back to a
             # uniform prior and the annotations never reach the PIPs.
             'p0_t': p_0,
-            # gen_cred recomputes the PIPs after its own sweep and writes
-            # pip.csv, which is the only PIP anything downstream reads, so it
-            # needs these to complete the sum at that point too.
+            # Completion can also expand the conditional search support.
             'posterior_completion': options.get('posterior_completion', 0),
             'completion_seeds': options.get('completion_seeds', 8),
             'completion_width': options.get('completion_width', 32),

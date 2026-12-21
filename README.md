@@ -134,3 +134,31 @@ code as an external tool: point its `beatrice_dir` argument at a clone of this
 repository.
 
 Nothing here depends on the benchmark.
+
+## Marginal probabilities and conditional search
+
+The fitted prior is shared across all configurations of a locus, including
+the empty model. Training caches log Bayes factors, then adds the final log
+prior once. The fitted support includes the empty model, every singleton,
+the sampled configurations and any requested joint posterior completion.
+This is a truncated posterior. Large multi-effect regions can still be
+poorly covered. A high PIP on this support does not guarantee calibration.
+
+`pip.csv` now reports the fitted marginal probabilities saved in `res`.
+Previously the credible-set search could increase a lead's PIP just by
+adding many configurations containing that lead. When constructing sets,
+`search_pip.csv` records that post-search diagnostic separately. The
+conditional search still constructs the sets. Their coverage needs its own
+assessment. Regenerate results before comparing releases. Historical tuning
+results predate the scoring correction.
+
+Run these tests from the repository root with the runtime dependencies installed.
+
+```bash
+BEATRICE_DEVICE=cpu python -m unittest scripts.test_configuration_weights
+BEATRICE_DEVICE=cpu python scripts/test_rss_rescale.py
+```
+
+The configuration tests compare to an independent Gaussian enumeration,
+vary visit order, exercise the null and isolated-signal cases and check
+that conditional search leaves the exported marginal probabilities alone.
