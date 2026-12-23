@@ -37,6 +37,12 @@ FLAGS = flags.FLAGS
 # locus's likely causal count differs from n_caus, they are worth revisiting.
 
 flags.DEFINE_string('manifest', None, 'TSV of per-region z,LD,annot,target,N (one row per region).')
+flags.DEFINE_boolean('genome_pairs', False,
+                     'Sparse genome-wide ABF inference on an extended manifest. No neural training.')
+flags.DEFINE_boolean('export_prior_odds', False,
+                     'Write prior_odds.tsv per block for optional genome-wide rescoring.')
+flags.DEFINE_boolean('full_kl', False,
+                     'Include all Bernoulli KL terms in the joint neural objective.')
 flags.DEFINE_string('prior_head', 'lassonet', "Shared prior head: 'lassonet' or 'linear'.")
 flags.DEFINE_string('save_prior_weights', '', 'Optional path to save the trained shared prior head (.pt).')
 flags.DEFINE_integer('N', 50000, 'Default sample size when a manifest row omits N.', lower_bound=0)
@@ -117,6 +123,14 @@ def _parse_manifest(path, default_N):
 
 
 def main(argv):
+    if FLAGS.genome_pairs:
+        from scripts.genome_posterior import run_manifest
+        supplied = [name for name in FLAGS if FLAGS[name].present and name not in
+                    ('manifest', 'sigma_sq', 'genome_pairs')]
+        if supplied:
+            raise ValueError('unsupported options with --genome_pairs: ' + ', '.join(supplied))
+        run_manifest(FLAGS.manifest, FLAGS.sigma_sq)
+        return
     import scripts.joint_trainer as joint_trainer
     if FLAGS.prior_head not in ('lassonet', 'linear'):
         raise ValueError(f"--prior_head must be 'lassonet' or 'linear', got {FLAGS.prior_head!r}")
@@ -126,6 +140,8 @@ def main(argv):
 
     options = {
         'regions': regions,
+        'full_kl': FLAGS.full_kl,
+        'export_prior_odds': FLAGS.export_prior_odds,
         'prior_head': FLAGS.prior_head,
         'save_prior_weights': FLAGS.save_prior_weights,
         'NN': [int(i) for i in FLAGS.neural_network],

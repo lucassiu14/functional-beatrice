@@ -384,8 +384,16 @@ def anchor_prior_mass(p0, mass, logit=None, eps=1e-7):
     return torch.clamp(scaled, eps, 1.0 - 1e-6)
 
 
+def _bernoulli_kl(imp, prior, eps, indices=None):
+    # The factorised KL is additive over all variants. A random top-k mask
+    # is appropriate for a sparse likelihood approximation, not for this sum.
+    q, p = (imp, prior) if indices is None else (imp[indices], prior[indices])
+    return (torch.sum(q * (torch.log(q + eps) - torch.log(p + eps)))
+            + torch.sum((1 - q) * (torch.log(1 - q + eps) - torch.log(1 - p + eps))))
+
+
 def _region_elbo(model, p_0, S, Z, LD, temp, n_samples, sigma_sq,
-                 n_sub, K_C, gamma, lambda_reg, memo):
+                 n_sub, K_C, gamma, lambda_reg, memo, full_kl=False):
     """One region's differentiable loss (lik + kl + reg), populating `memo`.
     Mirrors finemapper_lassonet.train's inner body; NO optimiser step here - the
     joint loop sums these across regions and steps ONCE.
@@ -442,10 +450,7 @@ def _region_elbo(model, p_0, S, Z, LD, temp, n_samples, sigma_sq,
         best_ind = torch.topk(c[0], 1).indices
         valid_samples = 1
 
-    x2 = imp[best_ind]
-    x1 = p_0[best_ind]
-    kl_loss = torch.sum(x2 * (torch.log(x2 + eps) - torch.log(x1 + eps))) + \
-              torch.sum((1 - x2) * (torch.log(1 - x2 + eps) - torch.log(1 - x1 + eps)))
+    kl_loss = _bernoulli_kl(imp, p_0, eps, None if full_kl else best_ind)
     reg_loss = lambda_reg * torch.sum(p_0 ** 2)
 
     region_loss = (loss / valid_samples) + kl_loss + reg_loss
@@ -741,7 +746,7 @@ def run_joint(options):
                                          if logit_all is not None else None)),
                 r['S'], r['Z'], r['LD'],
                 temp, n_samples, gpu_ts(sigma_sq), r['N'], K_C, gamma,
-                lambda_reg, r['memo'])
+                lambda_reg, r['memo'], full_kl=options.get('full_kl', False))
             total = total + region_loss / R          # EQUAL weight per region
         total.backward()
         opt.step()
@@ -802,6 +807,10 @@ def run_joint(options):
                'feature_importance': prior_head.feature_importance}
         os.makedirs(r['target'], exist_ok=True)
         save_object(res, os.path.join(r['target'], 'res'))
+        if options.get('export_prior_odds'):
+            prob = p_0.detach().reshape(-1).cpu().double().numpy()
+            pd.DataFrame(dict(variant_names=r['names'], odds=prob / (1-prob))).to_csv(
+                os.path.join(r['target'], 'prior_odds.tsv'), sep='\t', index=False)
 
         # Annotation importance for the SHARED head. Identical for every region
         # by construction (one head across all R), but written into each
